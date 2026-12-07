@@ -222,6 +222,13 @@ func wrapNotFoundSubmitError(op Operation, attempt int, firstFailure *OperationE
 		Class:      FailureNotFound,
 		Cause:      err,
 	}
+
+	var nf *tfresource.NotFoundError
+	explicitMsg := ""
+	if errors.As(err, &nf) {
+		explicitMsg = extractCompatNotFoundLine(nf.Message)
+	}
+
 	var rf volcengineerr.RequestFailure
 	if errors.As(err, &rf) {
 		opErr.RequestID = rf.RequestID()
@@ -232,11 +239,21 @@ func wrapNotFoundSubmitError(op Operation, attempt int, firstFailure *OperationE
 		if errors.As(err, &ve) {
 			opErr.ErrorCode = ve.Code()
 			opErr.StatusMessage = ve.Message()
-		} else if msg := compatNotFoundMessage(err); msg != "" {
+		}
+	}
+
+	if explicitMsg != "" {
+		opErr.StatusMessage = explicitMsg
+		if opErr.ErrorCode == "" {
+			opErr.ErrorCode = "NotFound"
+		}
+	} else if opErr.StatusMessage == "" && opErr.ErrorCode == "" {
+		if msg := compatNotFoundMessage(err); msg != "" {
 			opErr.ErrorCode = "NotFound"
 			opErr.StatusMessage = msg
 		}
 	}
+
 	attachPriorFailure(opErr, firstFailure)
 	return &tfresource.NotFoundError{
 		LastError: opErr,
@@ -244,19 +261,49 @@ func wrapNotFoundSubmitError(op Operation, attempt int, firstFailure *OperationE
 	}
 }
 
-// compatNotFoundMessage preserves the reason from non-SDK compatibility
-// NotFound errors (such as "missing required cluster (HandlerErrorCode: NotFound)")
-// as a bounded single-line status message.
+// compatNotFoundMessage preserves a single displayable reason line from
+// non-SDK compatibility NotFound errors (such as "missing required cluster
+// (HandlerErrorCode: NotFound)") without pulling in trailing detail lines.
 func compatNotFoundMessage(err error) string {
 	raw := err
 	var nf *tfresource.NotFoundError
-	if errors.As(err, &nf) && nf.LastError != nil {
-		raw = nf.LastError
+	if errors.As(err, &nf) {
+		if msg := extractCompatNotFoundLine(nf.Message); msg != "" {
+			return msg
+		}
+		if nf.LastError != nil {
+			raw = nf.LastError
+		}
 	}
 	if raw == nil {
 		return ""
 	}
-	msg := strings.Join(strings.Fields(strings.TrimSpace(raw.Error())), " ")
+	return extractCompatNotFoundLine(raw.Error())
+}
+
+func extractCompatNotFoundLine(text string) string {
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	for _, line := range lines {
+		if strings.Contains(line, cloudControlNotFoundHandlerErrorCode) {
+			if msg := sanitizeDisplayableNotFoundLine(line); msg != "" {
+				return msg
+			}
+		}
+	}
+	for _, line := range lines {
+		if msg := sanitizeDisplayableNotFoundLine(line); msg != "" {
+			return msg
+		}
+	}
+	return ""
+}
+
+func sanitizeDisplayableNotFoundLine(text string) string {
+	firstLine := strings.TrimSpace(strings.ReplaceAll(text, "\r\n", "\n"))
+	if idx := strings.IndexByte(firstLine, '\n'); idx >= 0 {
+		firstLine = firstLine[:idx]
+	}
+	msg := strings.Join(strings.Fields(strings.TrimSpace(firstLine)), " ")
 	if msg == "" || msg == "couldn't find resource" {
 		return ""
 	}

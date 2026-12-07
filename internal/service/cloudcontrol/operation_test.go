@@ -603,15 +603,19 @@ func TestClassifyFailure(t *testing.T) {
 		"resource conflict with inner duplicate prefix":   {failed("t", "ResourceConflict", "Duplicate: name already exists", now), FailureTerminal},
 		"resource conflict with chained duplicate prefix": {failed("t", "ResourceConflict", "ResourceConflict: Duplicate: name already exists", now), FailureTerminal},
 		"handler error code duplicate":                    {failed("t", "ResourceConflict", "failed (HandlerErrorCode: Duplicate)", now), FailureTerminal},
+		"full handler failed conflict.name":               {failed("t", "ResourceConflict", "an error occurred when calling CreateResource operation: Volcengine::VKE::NodePool Handler returned status FAILED: ResourceConflict: Conflict.Name: The specified name conflicts with existing NodePool.(HandlerErrorCode: ResourceConflict)", now), FailureTerminal},
+		"full handler failed duplicate":                   {failed("t", "ResourceConflict", "an error occurred when calling CreateResource operation: Volcengine::VKE::NodePool Handler returned status FAILED: ResourceConflict: Duplicate: name already exists.(HandlerErrorCode: ResourceConflict)", now), FailureTerminal},
+		"full handler failed transient alreadyexists":     {failed("t", "ResourceConflict", "an error occurred when calling CreateResource operation: Volcengine::VKE::NodePool Handler returned status FAILED: ResourceConflict: Conflict.InvalidState: nodepool alreadyexists is updating.(HandlerErrorCode: ResourceConflict)", now), FailureRetryable},
 		"transient conflict mentioning alreadyexists":     {failed("t", "ResourceConflict", "ResourceConflict: Conflict.InvalidState: nodepool alreadyexists is updating", now), FailureRetryable},
 		"transient conflict with alreadyexists single":    {failed("t", "ResourceConflict", "ResourceConflict: Conflict.InvalidState: alreadyexists", now), FailureRetryable},
-		"flow limit":                                      {failed("t", "AccountFlowLimitExceeded", "", now), FailureRetryable},
-		"internal error":                                  {failed("t", "InternalError", "", now), FailureRetryable},
-		"access denied":                                   {failed("t", "AccessDenied", "AccessDenied", now), FailureTerminal},
-		"invalid parameter":                               {failed("t", "InvalidParameter", "InvalidParameter: bad", now), FailureTerminal},
-		"quota":                                           {failed("t", "QuotaExceed.EndpointEachVpc", "", now), FailureTerminal},
-		"not found":                                       {failed("t", "InvalidVpc.NotFound", "", now), FailureNotFound},
-		"empty":                                           {event(base.FAILED, "t", now), FailureTerminal},
+		"transient conflict mentioning failed wrapper":    {failed("t", "ResourceConflict", "ResourceConflict: Conflict.InvalidState: note says Handler returned status FAILED: alreadyexists", now), FailureRetryable},
+		"flow limit":        {failed("t", "AccountFlowLimitExceeded", "", now), FailureRetryable},
+		"internal error":    {failed("t", "InternalError", "", now), FailureRetryable},
+		"access denied":     {failed("t", "AccessDenied", "AccessDenied", now), FailureTerminal},
+		"invalid parameter": {failed("t", "InvalidParameter", "InvalidParameter: bad", now), FailureTerminal},
+		"quota":             {failed("t", "QuotaExceed.EndpointEachVpc", "", now), FailureTerminal},
+		"not found":         {failed("t", "InvalidVpc.NotFound", "", now), FailureNotFound},
+		"empty":             {event(base.FAILED, "t", now), FailureTerminal},
 	}
 	for name, c := range cases {
 		if got := classifyFailure(&c.ev); got != c.want {
@@ -867,6 +871,94 @@ func TestRunFinalNotFoundPreservesPriorFailure(t *testing.T) {
 		}
 		if !strings.Contains(opErr.StatusMessage, "missing required cluster") || !strings.Contains(err.Error(), "missing required cluster") {
 			t.Fatalf("compat NotFound lost concrete reason: opErr=%+v err=%q", opErr, err.Error())
+		}
+	})
+
+	t.Run("explicit NotFoundError Message takes precedence over internal LastError", func(t *testing.T) {
+		f := newFakeCC()
+		patch := `[{"op":"replace","path":"/Description","value":"x"}]`
+		stable := UpdateOperationToken(testType, testID, patch)
+		f.submitErrs = []error{
+			&tfresource.NotFoundError{
+				Message:   "missing required cluster",
+				LastError: errors.New("internal-test-marker\nrequest_body={\"Password\":\"secret\"}"),
+			},
+		}
+
+		_, err := Run(context.Background(), f, Operation{
+			Kind:          OperationUpdate,
+			TypeName:      testType,
+			Region:        "cn-beijing",
+			Identifier:    testID,
+			PatchDocument: []any{map[string]any{"op": "replace", "path": "/Description", "value": "x"}},
+			StableToken:   stable,
+			Timing:        fastTiming(),
+		})
+		if !tfresource.NotFound(err) {
+			t.Fatalf("error = %v, want NotFoundError", err)
+		}
+		if !strings.Contains(err.Error(), "missing required cluster") {
+			t.Fatalf("explicit Message was lost: %q", err.Error())
+		}
+		if strings.Contains(err.Error(), "internal-test-marker") || strings.Contains(err.Error(), "request_body") {
+			t.Fatalf("internal LastError leaked into user-facing error: %q", err.Error())
+		}
+	})
+
+	t.Run("multiline text compatibility NotFound drops trailing request detail lines", func(t *testing.T) {
+		f := newFakeCC()
+		f.submitErrs = []error{
+			errors.New("missing required cluster (HandlerErrorCode: NotFound)\nrequest_detail: target_state={\"Password\":\"secret\"}"),
+		}
+
+		state := map[string]any{"ClusterId": "cd-gone", "Name": "pool-a"}
+		_, err := Run(context.Background(), f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-compat-multiline"),
+			Timing:      fastTiming(),
+		})
+		if !tfresource.NotFound(err) {
+			t.Fatalf("error = %v, want NotFoundError", err)
+		}
+		if !strings.Contains(err.Error(), "missing required cluster") {
+			t.Fatalf("compat NotFound lost concrete reason: %q", err.Error())
+		}
+		if strings.Contains(err.Error(), "request_detail") || strings.Contains(err.Error(), "Password") {
+			t.Fatalf("trailing detail line leaked into error: %q", err.Error())
+		}
+	})
+
+	t.Run("multiline explicit NotFoundError Message selects HandlerErrorCode line and drops request details", func(t *testing.T) {
+		f := newFakeCC()
+		patch := `[{"op":"replace","path":"/Description","value":"x"}]`
+		stable := UpdateOperationToken(testType, testID, patch)
+		f.submitErrs = []error{
+			&tfresource.NotFoundError{
+				Message:   "update failed\nmissing cluster (HandlerErrorCode: NotFound)\nrequest_detail=secret-payload",
+				LastError: errors.New("internal-last-error-marker"),
+			},
+		}
+
+		_, err := Run(context.Background(), f, Operation{
+			Kind:          OperationUpdate,
+			TypeName:      testType,
+			Region:        "cn-beijing",
+			Identifier:    testID,
+			PatchDocument: []any{map[string]any{"op": "replace", "path": "/Description", "value": "x"}},
+			StableToken:   stable,
+			Timing:        fastTiming(),
+		})
+		if !tfresource.NotFound(err) {
+			t.Fatalf("error = %v, want NotFoundError", err)
+		}
+		if !strings.Contains(err.Error(), "missing cluster (HandlerErrorCode: NotFound)") {
+			t.Fatalf("expected marked reason line from explicit Message, got: %q", err.Error())
+		}
+		if strings.Contains(err.Error(), "request_detail") || strings.Contains(err.Error(), "internal-last-error-marker") {
+			t.Fatalf("must drop trailing details and internal LastError, got: %q", err.Error())
 		}
 	})
 }

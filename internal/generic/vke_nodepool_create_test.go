@@ -7,13 +7,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/volcengine/volcengine-go-sdk/volcengine"
+	"github.com/volcengine/volcengine-go-sdk/volcengine/credentials"
 	"github.com/volcengine/volcengine-go-sdk/volcengine/request"
 	"github.com/volcengine/volcengine-go-sdk/volcengine/response"
+	"github.com/volcengine/volcengine-go-sdk/volcengine/session"
 	"github.com/volcengine/volcengine-go-sdk/volcengine/volcengineerr"
 
 	"github.com/volcengine/terraform-provider-volcenginecc/internal/base"
@@ -491,4 +496,195 @@ func TestVKENodePoolLookupErrorLogFieldsSanitizesRawSTSBody(t *testing.T) {
 			t.Fatalf("RequestFailure message leaked into log field %q=%q", k, s)
 		}
 	}
+}
+
+func TestCreateVKENodePoolRealSDKFullHandlerFailedFormat(t *testing.T) {
+	t.Parallel()
+	const (
+		fullConflictNameMsg = "an error occurred when calling CreateResource operation: Volcengine::VKE::NodePool Handler returned status FAILED: ResourceConflict: Conflict.Name: The specified name conflicts with existing NodePool.(HandlerErrorCode: ResourceConflict)"
+		fullDuplicateMsg    = "an error occurred when calling CreateResource operation: Volcengine::VKE::NodePool Handler returned status FAILED: ResourceConflict: Duplicate: The specified name already exists.(HandlerErrorCode: ResourceConflict)"
+	)
+
+	cases := map[string]struct {
+		asyncMode     bool
+		message       string
+		expectNameHit bool
+	}{
+		"sync HTTP 409 full Handler returned status FAILED Conflict.Name": {
+			asyncMode:     false,
+			message:       fullConflictNameMsg,
+			expectNameHit: true,
+		},
+		"async GetTask full Handler returned status FAILED Conflict.Name": {
+			asyncMode:     true,
+			message:       fullConflictNameMsg,
+			expectNameHit: true,
+		},
+		"sync HTTP 409 full Handler returned status FAILED Duplicate": {
+			asyncMode:     false,
+			message:       fullDuplicateMsg,
+			expectNameHit: false,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var (
+				mu           sync.Mutex
+				createCalls  int
+				getTaskCalls int
+				listCalls    int
+				getCalls     int
+				gotFilter    map[string]any
+			)
+			poolProps := mustJSON(t, map[string]any{
+				"ClusterId":  "cd-1",
+				"NodePoolId": "pd-failed",
+				"Name":       "pool-admin",
+				"Status": map[string]any{
+					"Phase":      "Failed",
+					"Conditions": []map[string]any{{"Type": "Unknown"}},
+				},
+				"NodeStatistics": map[string]any{
+					"TotalCount": 0,
+				},
+			})
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				action := r.URL.Query().Get("Action")
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				w.Header().Set("Content-Type", "application/json")
+
+				mu.Lock()
+				defer mu.Unlock()
+
+				switch action {
+				case "CreateResource":
+					createCalls++
+					if !tc.asyncMode {
+						w.WriteHeader(http.StatusConflict)
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"ResponseMetadata": map[string]any{
+								"RequestId": "req-409-full",
+								"Action":    "CreateResource",
+								"Version":   "2025-06-01",
+								"Service":   "cloudcontrol",
+								"Region":    "cn-beijing",
+								"Error": map[string]any{
+									"Code":    "ResourceConflict",
+									"Message": tc.message,
+								},
+							},
+						})
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"ResponseMetadata": map[string]any{"RequestId": "req-create-async"},
+						"Result": map[string]any{
+							"OperationStatus": base.IN_PROGRESS,
+							"TaskID":          "task-async-conflict",
+							"EventTime":       time.Now().UTC().Format(time.RFC3339),
+						},
+					})
+				case "GetTask":
+					getTaskCalls++
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"ResponseMetadata": map[string]any{"RequestId": "req-gettask"},
+						"Result": map[string]any{
+							"OperationStatus": base.FAILED,
+							"TaskID":          "task-async-conflict",
+							"ErrorCode":       "ResourceConflict",
+							"StatusMessage":   tc.message,
+							"EventTime":       time.Now().UTC().Format(time.RFC3339),
+						},
+					})
+				case "ListResources":
+					listCalls++
+					if f, ok := body["Filter"].(map[string]any); ok {
+						gotFilter = f
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"ResponseMetadata": map[string]any{"RequestId": "req-list"},
+						"Result": map[string]any{
+							"ResourceDescriptions": []map[string]any{
+								{"Identifier": "cd-1|pd-failed"},
+							},
+						},
+					})
+				case "GetResource":
+					getCalls++
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"ResponseMetadata": map[string]any{"RequestId": "req-get"},
+						"Result": map[string]any{
+							"ResourceDescription": map[string]any{
+								"Identifier": "cd-1|pd-failed",
+								"Properties": poolProps,
+							},
+						},
+					})
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer srv.Close()
+
+			// Wrap transport to bypass any ambient HTTP_PROXY env var while
+			// exercising the real volcengine-go-sdk client and unmarshaler.
+			transport := srv.Client().Transport
+			httpClient := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				return transport.RoundTrip(req)
+			})}
+			cfg := volcengine.NewConfig().
+				WithEndpoint(strings.TrimPrefix(srv.URL, "http://")).
+				WithRegion("cn-beijing").
+				WithDisableSSL(true).
+				WithHTTPClient(httpClient).
+				WithMaxRetries(0).
+				WithCredentials(credentials.NewStaticCredentials("test-ak", "test-sk", ""))
+			sess, err := session.NewSession(cfg)
+			if err != nil {
+				t.Fatalf("session.NewSession: %v", err)
+			}
+			ccClient := cloudcontrol.New(sess)
+
+			stable := tfcloudcontrol.CreateOperationToken(volcengineVKENodePoolType, "uid-real-sdk-"+name)
+			_, err = createVKENodePoolWithConflictDiagnostic(context.Background(), ccClient, sampleNodePoolCreateOp(stable))
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if !tfcloudcontrol.IsTerminalConflictError(err) {
+				t.Fatalf("expected IsTerminalConflictError=true, got %v", err)
+			}
+			if tc.expectNameHit && !tfcloudcontrol.IsNameConflictError(err) {
+				t.Fatalf("expected IsNameConflictError=true, got %v", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if createCalls != 1 {
+				t.Fatalf("CreateResource calls = %d, want 1 (must stop immediately on terminal conflict)", createCalls)
+			}
+			if tc.asyncMode && getTaskCalls != 1 {
+				t.Fatalf("GetTask calls = %d, want 1", getTaskCalls)
+			}
+			if listCalls != 1 || getCalls != 1 {
+				t.Fatalf("diagnostic lookup calls list=%d get=%d, want 1/1", listCalls, getCalls)
+			}
+			if gotFilter["ClusterId"] != "cd-1" || gotFilter["Name"] != "pool-admin" {
+				t.Fatalf("ListResources Filter = %#v, want ClusterId=cd-1 Name=pool-admin", gotFilter)
+			}
+			msg := err.Error()
+			for _, want := range []string{`conflicting VKE node pool "cd-1|pd-failed"`, `phase="Failed"`, `conditions="Unknown"`, "total_nodes=0"} {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("error %q missing %q", msg, want)
+				}
+			}
+		})
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }

@@ -104,7 +104,7 @@ func createVKENodePoolWithConflictDiagnostic(ctx context.Context, api vkeNodePoo
 
 func createVKENodePoolWithConflictDiagnosticTimeout(ctx context.Context, api vkeNodePoolCloudControlAPI, op tfcloudcontrol.Operation, diagTimeout time.Duration) (*tfcloudcontrol.Result, error) {
 	result, err := tfcloudcontrol.Run(ctx, api, op)
-	if err == nil || !tfcloudcontrol.IsNameConflictError(err) {
+	if err == nil || !tfcloudcontrol.IsTerminalConflictError(err) {
 		return result, err
 	}
 

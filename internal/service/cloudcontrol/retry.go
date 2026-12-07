@@ -70,6 +70,7 @@ func isNameConflictCode(code string) bool {
 
 // extractErrorCodes pulls structured error code tokens from a Cloud Control
 // ErrorCode or StatusMessage without scanning free-text descriptions:
+//   - Volcengine wrapper prefix: "... Handler returned status FAILED: CodeA: CodeB: ..."
 //   - colon-delimited leading code chain: "CodeA: CodeB: free text..."
 //   - two-code pair without trailing description: "CodeA: CodeB"
 //   - bare single code token: "Conflict.Name", "Duplicate"
@@ -79,8 +80,18 @@ func extractErrorCodes(text string) []string {
 	if s == "" {
 		return nil
 	}
+	handlerCode := extractHandlerErrorCode(s)
+
+	target := s
+	if !startsWithErrorCodePrefix(s) {
+		if stripped, ok := stripCloudControlStatusPrefix(s); ok {
+			target = stripped
+		}
+	}
+	target = stripTrailingHandlerErrorCode(target)
+
 	var codes []string
-	rem := s
+	rem := target
 	for {
 		idx := strings.IndexByte(rem, ':')
 		if idx < 0 {
@@ -96,13 +107,48 @@ func extractErrorCodes(text string) []string {
 	// Accept a bare code ("Duplicate") or second code in "OuterCode: InnerCode"
 	// when no trailing description follows. Do not accept a single trailing
 	// word after two or more codes (e.g. "ResourceConflict: Conflict.State: updating").
-	if len(codes) <= 1 && isErrorCodeToken(rem) {
-		codes = append(codes, rem)
+	trimmedRem := strings.TrimRight(rem, ".")
+	if len(codes) <= 1 && isErrorCodeToken(trimmedRem) {
+		codes = append(codes, trimmedRem)
 	}
-	if handlerCode := extractHandlerErrorCode(s); handlerCode != "" {
+	if handlerCode != "" {
 		codes = append(codes, handlerCode)
 	}
 	return codes
+}
+
+func startsWithErrorCodePrefix(s string) bool {
+	idx := strings.IndexByte(s, ':')
+	if idx < 0 {
+		return isErrorCodeToken(s)
+	}
+	return isErrorCodeToken(strings.TrimSpace(s[:idx]))
+}
+
+// stripCloudControlStatusPrefix advances past Volcengine Cloud Control's
+// documented failure wrapper prefix (e.g. "an error occurred when calling
+// CreateResource operation: Volcengine::VKE::NodePool Handler returned status
+// FAILED: ResourceConflict: Conflict.Name: ...").
+func stripCloudControlStatusPrefix(s string) (string, bool) {
+	lower := strings.ToLower(s)
+	for _, marker := range []string{
+		"handler returned status failed:",
+		"status failed:",
+	} {
+		if idx := strings.Index(lower, marker); idx >= 0 {
+			return strings.TrimSpace(s[idx+len(marker):]), true
+		}
+	}
+	return "", false
+}
+
+func stripTrailingHandlerErrorCode(text string) string {
+	const prefix = "(HandlerErrorCode:"
+	idx := strings.Index(text, prefix)
+	if idx < 0 {
+		return text
+	}
+	return strings.TrimSpace(text[:idx])
 }
 
 func extractHandlerErrorCode(text string) string {
@@ -210,6 +256,24 @@ func isTerminalConflictText(text string) bool {
 		if isTerminalConflictCode(code) {
 			return true
 		}
+	}
+	return false
+}
+
+// IsTerminalConflictError reports whether the outermost Cloud Control
+// OperationError (or raw SDK error) failed due to a permanent naming or
+// existence conflict (Conflict.Name, AlreadyExists, Duplicate).
+func IsTerminalConflictError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var opErr *OperationError
+	if errors.As(err, &opErr) {
+		return isTerminalConflictText(opErr.ErrorCode) || isTerminalConflictText(opErr.StatusMessage)
+	}
+	var ve volcengineerr.Error
+	if errors.As(err, &ve) {
+		return isTerminalConflictText(ve.Code()) || isTerminalConflictText(ve.Message())
 	}
 	return false
 }
