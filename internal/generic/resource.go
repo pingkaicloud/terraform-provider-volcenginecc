@@ -546,14 +546,20 @@ func (r *genericResource) Create(ctx context.Context, request resource.CreateReq
 	// The framework-only primary identifier is populated for Read/Delete but is
 	// not a Cloud Control create property.
 	delete(targetState, "ID")
-	result, err := tfcloudcontrol.Run(ctx, cloudControlClient, tfcloudcontrol.Operation{
+	createOp := tfcloudcontrol.Operation{
 		Kind:        tfcloudcontrol.OperationCreate,
 		TypeName:    r.ccTypeName,
 		Region:      r.provider.Region(ctx),
 		TargetState: &targetState,
 		StableToken: tfcloudcontrol.CreateOperationToken(r.ccTypeName, r.provider.CreateIdentity(ctx)),
 		Timeout:     r.createTimeout,
-	})
+	}
+	var result *tfcloudcontrol.Result
+	if r.ccTypeName == volcengineVKENodePoolType {
+		result, err = createVKENodePoolWithConflictDiagnostic(ctx, cloudControlClient, createOp)
+	} else {
+		result, err = tfcloudcontrol.Run(ctx, cloudControlClient, createOp)
+	}
 	if err != nil {
 		response.Diagnostics.Append(ServiceOperationErrorDiag("Cloud Control API", "CreateResource", err))
 		return

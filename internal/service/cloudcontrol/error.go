@@ -29,6 +29,15 @@ func wrapCloudControlNotFound(err error) error {
 	return err
 }
 
+// IsNotFoundError reports whether err is a Cloud Control NotFound error
+// (either an already-wrapped tfresource.NotFoundError or a raw SDK error).
+func IsNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return tfresource.NotFound(err) || isCloudControlNotFoundError(err)
+}
+
 // isCloudControlNotFoundError checks structured SDK error data first and uses
 // the exact Cloud Control handler marker only as a compatibility fallback.
 func isCloudControlNotFoundError(err error) bool {

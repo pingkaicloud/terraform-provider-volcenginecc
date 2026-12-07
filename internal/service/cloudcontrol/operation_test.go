@@ -6,6 +6,7 @@ package cloudcontrol
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -214,6 +215,9 @@ func TestRunDeleteReplayedTerminalCodeRetriesOnce(t *testing.T) {
 	if opErr.Class != FailureTerminal || opErr.TaskID != "task-fresh" || opErr.Attempts != 2 {
 		t.Fatalf("unexpected verdict: %+v", opErr)
 	}
+	if opErr.Prior != nil {
+		t.Fatalf("identical replayed terminal failure should not duplicate Prior, got %+v", opErr.Prior)
+	}
 	if f.submits != 2 {
 		t.Fatalf("submits = %d, want 2", f.submits)
 	}
@@ -397,6 +401,72 @@ func TestRunCreateReplayedFailureUsesNewTokenAndReturnsIdentifier(t *testing.T) 
 	}
 }
 
+func TestRunCreateConflictNameStopsWithoutRetry(t *testing.T) {
+	t.Parallel()
+	f := newFakeCC()
+	f.verdicts = []cloudcontrol.ProgressEvent{
+		failed("task-conflict", "ResourceConflict", "ResourceConflict: Conflict.Name: The specified name conflicts with existing NodePool.", time.Now()),
+	}
+
+	state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+	_, err := Run(context.Background(), f, Operation{
+		Kind:        OperationCreate,
+		TypeName:    "Volcengine::VKE::NodePool",
+		Region:      "cn-beijing",
+		TargetState: &state,
+		StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-conflict"),
+		Timing:      fastTiming(),
+	})
+	var opErr *OperationError
+	if !errors.As(err, &opErr) {
+		t.Fatalf("error = %v, want *OperationError", err)
+	}
+	if opErr.Class != FailureTerminal || opErr.Attempts != 1 || f.submits != 1 {
+		t.Fatalf("conflict.name must stop immediately: submits=%d opErr=%+v", f.submits, opErr)
+	}
+	if !IsNameConflictError(err) {
+		t.Fatalf("IsNameConflictError(%v) = false, want true", err)
+	}
+}
+
+func TestRunCreateReplayedFailureThenConflictNamePreservesPrior(t *testing.T) {
+	t.Parallel()
+	f := newFakeCC()
+	stable := CreateOperationToken("Volcengine::VKE::NodePool", "uid-quota")
+	old := time.Now().Add(-10 * time.Minute)
+	f.byToken[stable] = failed("task-quota", "QuotaExceeded", "QuotaExceeded: auto_scaling group-max-number reached", old)
+	f.verdicts = []cloudcontrol.ProgressEvent{
+		failed("task-conflict", "ResourceConflict", "ResourceConflict: Conflict.Name: The specified name conflicts with existing NodePool.", time.Now()),
+	}
+
+	state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+	_, err := Run(context.Background(), f, Operation{
+		Kind:        OperationCreate,
+		TypeName:    "Volcengine::VKE::NodePool",
+		Region:      "cn-beijing",
+		TargetState: &state,
+		StableToken: stable,
+		Timing:      fastTiming(),
+	})
+	var opErr *OperationError
+	if !errors.As(err, &opErr) {
+		t.Fatalf("error = %v, want *OperationError", err)
+	}
+	if opErr.Class != FailureTerminal || opErr.Attempts != 2 || f.submits != 2 {
+		t.Fatalf("submits=%d opErr=%+v, want 2 attempts terminal", f.submits, opErr)
+	}
+	if !IsNameConflictError(err) {
+		t.Fatalf("IsNameConflictError(%v) = false, want true", err)
+	}
+	if opErr.Prior == nil || opErr.Prior.TaskID != "task-quota" || opErr.Prior.ErrorCode != "QuotaExceeded" || opErr.Prior.Class != FailureReplayed {
+		t.Fatalf("Prior = %+v, want replayed task-quota QuotaExceeded", opErr.Prior)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "Conflict.Name") || !strings.Contains(msg, "prior_failure:") || !strings.Contains(msg, "QuotaExceeded") {
+		t.Fatalf("error string missing prior failure context: %s", msg)
+	}
+}
+
 func TestRunCreateFailedWithIdentifierDoesNotResubmit(t *testing.T) {
 	t.Parallel()
 	f := newFakeCC()
@@ -525,6 +595,11 @@ func TestClassifyFailure(t *testing.T) {
 	}{
 		"invalid lock in status message only": {failed("t", "InvalidRequest", "InvalidRequest: InvalidEndpointService.InvalidLock: refused", now), FailureRetryable},
 		"resource conflict code":              {failed("t", "ResourceConflict", "", now), FailureRetryable},
+		"transient state conflict":            {failed("t", "ResourceConflict", "ResourceConflict: Conflict.InvalidState: updating", now), FailureRetryable},
+		"vke nodepool name conflict":          {failed("t", "ResourceConflict", "ResourceConflict: Conflict.Name: The specified name conflicts with existing NodePool.", now), FailureTerminal},
+		"conflict.name code":                  {failed("t", "Conflict.Name", "", now), FailureTerminal},
+		"already exists":                      {failed("t", "ResourceConflict", "InvalidName.AlreadyExists: exists", now), FailureTerminal},
+		"duplicate code":                      {failed("t", "Duplicate.Name", "duplicate name", now), FailureTerminal},
 		"flow limit":                          {failed("t", "AccountFlowLimitExceeded", "", now), FailureRetryable},
 		"internal error":                      {failed("t", "InternalError", "", now), FailureRetryable},
 		"access denied":                       {failed("t", "AccessDenied", "AccessDenied", now), FailureTerminal},
@@ -581,10 +656,179 @@ func TestIsRetryableTransportError(t *testing.T) {
 	if isRetryableTransportError(volcengineerr.NewRequestFailure(volcengineerr.New("AccessDenied", "", nil), 403, "r")) {
 		t.Fatal("403 AccessDenied must not be retryable")
 	}
+	if isRetryableTransportError(volcengineerr.NewRequestFailure(volcengineerr.New("ResourceConflict", "Conflict.Name: exists", nil), 409, "r")) {
+		t.Fatal("409 Conflict.Name must not be retryable")
+	}
 	if isRetryableTransportError(context.Canceled) {
 		t.Fatal("cancellation must not be retried")
 	}
 	if !isRetryableTransportError(volcengineerr.New("RequestError", "send request failed", errors.New("read tcp: connection reset by peer"))) {
 		t.Fatal("network reset must be retryable")
 	}
+}
+
+func TestRunSyncHTTP409ConflictNameNormalizesAndPreservesPrior(t *testing.T) {
+	t.Parallel()
+	f := newFakeCC()
+	stable := CreateOperationToken("Volcengine::VKE::NodePool", "uid-sync-409")
+	old := time.Now().Add(-10 * time.Minute)
+	f.byToken[stable] = failed("task-quota", "QuotaExceeded", "QuotaExceeded: auto_scaling group-max-number reached", old)
+	f.submitErrs = []error{
+		nil,
+		volcengineerr.NewRequestFailure(
+			volcengineerr.New("ResourceConflict", "ResourceConflict: Conflict.Name: The specified name conflicts with existing NodePool.", nil),
+			409,
+			"req-409",
+		),
+	}
+
+	state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+	_, err := Run(context.Background(), f, Operation{
+		Kind:        OperationCreate,
+		TypeName:    "Volcengine::VKE::NodePool",
+		Region:      "cn-beijing",
+		TargetState: &state,
+		StableToken: stable,
+		Timing:      fastTiming(),
+	})
+	var opErr *OperationError
+	if !errors.As(err, &opErr) {
+		t.Fatalf("error = %v, want *OperationError", err)
+	}
+	if opErr.Class != FailureTerminal || opErr.RequestID != "req-409" || opErr.ErrorCode != "ResourceConflict" || opErr.Attempts != 2 {
+		t.Fatalf("unexpected OperationError: %+v", opErr)
+	}
+	if !IsNameConflictError(err) {
+		t.Fatalf("expected name conflict classification for sync 409: %v", err)
+	}
+	if opErr.Prior == nil || opErr.Prior.TaskID != "task-quota" || opErr.Prior.ErrorCode != "QuotaExceeded" {
+		t.Fatalf("Prior = %+v, want replayed task-quota QuotaExceeded", opErr.Prior)
+	}
+	var rf volcengineerr.RequestFailure
+	if !errors.As(err, &rf) || rf.StatusCode() != 409 {
+		t.Fatalf("Unwrap should preserve underlying RequestFailure, got %v", rf)
+	}
+	if f.submits != 2 {
+		t.Fatalf("submits = %d, want 2", f.submits)
+	}
+}
+
+func TestIsNameConflictError(t *testing.T) {
+	t.Parallel()
+	raw409 := volcengineerr.NewRequestFailure(
+		volcengineerr.New("ResourceConflict", "Conflict.Name: exists", nil),
+		409,
+		"req-raw",
+	)
+	if !IsNameConflictError(raw409) {
+		t.Fatal("raw SDK 409 Conflict.Name must match IsNameConflictError")
+	}
+	quotaWithConflictPrior := &OperationError{
+		ErrorCode:     "QuotaExceeded",
+		StatusMessage: "group-max-number reached",
+		Prior: &OperationError{
+			ErrorCode:     "ResourceConflict",
+			StatusMessage: "Conflict.Name: old",
+		},
+	}
+	if IsNameConflictError(quotaWithConflictPrior) {
+		t.Fatal("IsNameConflictError must inspect outermost OperationError, not Prior")
+	}
+}
+
+func TestRunFinalNotFoundPreservesPriorFailure(t *testing.T) {
+	t.Parallel()
+	t.Run("async ProgressEvent NotFound", func(t *testing.T) {
+		f := newFakeCC()
+		patch := `[{"op":"replace","path":"/Description","value":"x"}]`
+		stable := UpdateOperationToken(testType, testID, patch)
+		f.verdicts = []cloudcontrol.ProgressEvent{
+			failed("task-lock", "InvalidRequest", "InvalidRequest: InvalidEndpointService.InvalidLock: locked", time.Now()),
+			failed("task-nf", "InvalidEndpointService.NotFound", "resource was deleted", time.Now()),
+		}
+
+		_, err := Run(context.Background(), f, Operation{
+			Kind:          OperationUpdate,
+			TypeName:      testType,
+			Region:        "cn-beijing",
+			Identifier:    testID,
+			PatchDocument: []any{map[string]any{"op": "replace", "path": "/Description", "value": "x"}},
+			StableToken:   stable,
+			Timing:        fastTiming(),
+		})
+		if !tfresource.NotFound(err) {
+			t.Fatalf("error = %v, want NotFoundError", err)
+		}
+		var opErr *OperationError
+		if !errors.As(err, &opErr) || opErr.Class != FailureNotFound || opErr.Prior == nil || opErr.Prior.TaskID != "task-lock" {
+			t.Fatalf("NotFound must preserve prior failure: err=%v opErr=%+v", err, opErr)
+		}
+		if !strings.Contains(err.Error(), "prior_failure:") || !strings.Contains(err.Error(), "InvalidLock") {
+			t.Fatalf("NotFound Error() must include prior failure context: %q", err.Error())
+		}
+	})
+
+	t.Run("sync submit NotFound", func(t *testing.T) {
+		f := newFakeCC()
+		patch := `[{"op":"replace","path":"/Description","value":"x"}]`
+		stable := UpdateOperationToken(testType, testID, patch)
+		f.verdicts = []cloudcontrol.ProgressEvent{
+			failed("task-lock", "InvalidRequest", "InvalidRequest: InvalidEndpointService.InvalidLock: locked", time.Now()),
+		}
+		f.submitErrs = []error{
+			nil,
+			volcengineerr.NewRequestFailure(volcengineerr.New("InvalidEndpointService.NotFound", "deleted", nil), 404, "req-404"),
+		}
+
+		_, err := Run(context.Background(), f, Operation{
+			Kind:          OperationUpdate,
+			TypeName:      testType,
+			Region:        "cn-beijing",
+			Identifier:    testID,
+			PatchDocument: []any{map[string]any{"op": "replace", "path": "/Description", "value": "x"}},
+			StableToken:   stable,
+			Timing:        fastTiming(),
+		})
+		if !tfresource.NotFound(err) {
+			t.Fatalf("error = %v, want NotFoundError", err)
+		}
+		var opErr *OperationError
+		if !errors.As(err, &opErr) || opErr.Class != FailureNotFound || opErr.Prior == nil || opErr.Prior.TaskID != "task-lock" {
+			t.Fatalf("sync NotFound must preserve prior failure: err=%v opErr=%+v", err, opErr)
+		}
+		if !strings.Contains(err.Error(), "prior_failure:") || !strings.Contains(err.Error(), "InvalidLock") {
+			t.Fatalf("sync NotFound Error() must include prior failure context: %q", err.Error())
+		}
+	})
+
+	t.Run("sync Create HTTP 404 NotFound preserves Prior and NotFound type", func(t *testing.T) {
+		f := newFakeCC()
+		stable := CreateOperationToken("Volcengine::VKE::NodePool", "uid-create-404")
+		old := time.Now().Add(-10 * time.Minute)
+		f.byToken[stable] = failed("task-quota", "QuotaExceeded", "QuotaExceeded: group-max-number reached", old)
+		f.submitErrs = []error{
+			nil,
+			volcengineerr.NewRequestFailure(volcengineerr.New("InvalidCluster.NotFound", "cluster not found", nil), 404, "req-create-404"),
+		}
+
+		state := map[string]any{"ClusterId": "cd-gone", "Name": "pool-a"}
+		_, err := Run(context.Background(), f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: stable,
+			Timing:      fastTiming(),
+		})
+		if !tfresource.NotFound(err) {
+			t.Fatalf("error = %v, want NotFoundError", err)
+		}
+		var opErr *OperationError
+		if !errors.As(err, &opErr) || opErr.Class != FailureNotFound || opErr.RequestID != "req-create-404" || opErr.Prior == nil || opErr.Prior.TaskID != "task-quota" {
+			t.Fatalf("sync Create 404 must preserve FailureNotFound and Prior: err=%v opErr=%+v", err, opErr)
+		}
+		if !strings.Contains(err.Error(), "InvalidCluster.NotFound") || !strings.Contains(err.Error(), "prior_failure:") || !strings.Contains(err.Error(), "QuotaExceeded") {
+			t.Fatalf("sync Create 404 Error() missing details: %q", err.Error())
+		}
+	})
 }

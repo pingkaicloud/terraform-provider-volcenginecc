@@ -34,6 +34,18 @@ const (
 	FailureTerminal FailureClass = "terminal"
 )
 
+// terminalConflictMarkers identify permanent existence or naming conflicts
+// that Cloud Control frequently surfaces under a generic ErrorCode such as
+// "ResourceConflict". Retrying them with fresh client tokens cannot make
+// progress until the conflicting resource is removed or renamed.
+var terminalConflictMarkers = []string{
+	"conflict.name",
+	"alreadyexists",
+	"alreadyexist",
+	"duplicate.",
+	".duplicate",
+}
+
 // retryableMarkers are matched case-insensitively against the ErrorCode and
 // the handler code embedded in StatusMessage. Cloud Control frequently returns
 // a generic ErrorCode ("InvalidRequest") and puts the service code only in
@@ -70,6 +82,9 @@ func classifyFailure(event *cloudcontrol.ProgressEvent) FailureClass {
 	if isCloudControlNotFoundProgressEvent(event) {
 		return FailureNotFound
 	}
+	if isTerminalConflictEvent(event) {
+		return FailureTerminal
+	}
 	if event.ErrorCode != nil && isRetryableCode(*event.ErrorCode) {
 		return FailureRetryable
 	}
@@ -79,9 +94,63 @@ func classifyFailure(event *cloudcontrol.ProgressEvent) FailureClass {
 	return FailureTerminal
 }
 
+func isTerminalConflictEvent(event *cloudcontrol.ProgressEvent) bool {
+	if event == nil {
+		return false
+	}
+	if event.ErrorCode != nil && isTerminalConflictText(*event.ErrorCode) {
+		return true
+	}
+	if event.StatusMessage != nil && isTerminalConflictText(*event.StatusMessage) {
+		return true
+	}
+	return false
+}
+
+func isTerminalConflictText(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	if lower == "duplicate" {
+		return true
+	}
+	for _, marker := range terminalConflictMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsNameConflictError reports whether the outermost Cloud Control
+// OperationError (or raw SDK error) failed due to a permanent naming collision
+// (Conflict.Name).
+func IsNameConflictError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var opErr *OperationError
+	if errors.As(err, &opErr) {
+		return isNameConflictText(opErr.ErrorCode) || isNameConflictText(opErr.StatusMessage)
+	}
+	var ve volcengineerr.Error
+	if errors.As(err, &ve) {
+		return isNameConflictText(ve.Code()) || isNameConflictText(ve.Message())
+	}
+	return false
+}
+
+func isNameConflictText(text string) bool {
+	return strings.Contains(strings.ToLower(text), "conflict.name")
+}
+
 func isRetryableCode(text string) bool {
 	lower := strings.ToLower(text)
 	if lower == "" {
+		return false
+	}
+	if isTerminalConflictText(lower) {
 		return false
 	}
 	for _, marker := range retryableMarkers {
@@ -120,10 +189,16 @@ func isRetryableTransportError(err error) bool {
 		if rf.StatusCode() == 429 {
 			return true
 		}
+		if isTerminalConflictText(rf.Code()) || isTerminalConflictText(rf.Message()) {
+			return false
+		}
 		return isRetryableCode(rf.Code())
 	}
 	var ve volcengineerr.Error
 	if errors.As(err, &ve) {
+		if isTerminalConflictText(ve.Code()) || isTerminalConflictText(ve.Message()) {
+			return false
+		}
 		if isRetryableCode(ve.Code()) {
 			return true
 		}
