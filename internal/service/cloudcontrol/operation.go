@@ -135,7 +135,7 @@ func (e *OperationError) Error() string {
 		eventTime = e.EventTime.Format(time.RFC3339)
 	}
 	msg := fmt.Sprintf("Cloud Control %s failed: type=%q identifier=%q task_id=%q request_id=%q error_code=%q status_message=%q event_time=%s attempts=%d class=%s",
-		e.Kind, e.TypeName, e.Identifier, e.TaskID, e.RequestID, e.ErrorCode, e.StatusMessage, eventTime, e.Attempts, e.Class)
+		e.Kind, e.TypeName, e.Identifier, e.TaskID, e.RequestID, e.ErrorCode, displayableStatusMessage(e.StatusMessage), eventTime, e.Attempts, e.Class)
 	if e.Prior == nil {
 		return msg
 	}
@@ -148,7 +148,7 @@ func formatPriorFailure(prior *OperationError) string {
 		priorTime = prior.EventTime.Format(time.RFC3339)
 	}
 	return fmt.Sprintf("prior_failure: task_id=%q request_id=%q error_code=%q status_message=%q event_time=%s class=%s",
-		prior.TaskID, prior.RequestID, prior.ErrorCode, prior.StatusMessage, priorTime, prior.Class)
+		prior.TaskID, prior.RequestID, prior.ErrorCode, displayableStatusMessage(prior.StatusMessage), priorTime, prior.Class)
 }
 
 func wrapWithPriorFailure(err error, first *OperationError) error {
@@ -166,10 +166,11 @@ func attachPriorFailure(current, first *OperationError) {
 	if current == nil || first == nil || current == first {
 		return
 	}
-	if current.ErrorCode == first.ErrorCode && current.StatusMessage == first.StatusMessage {
+	if current.ErrorCode == first.ErrorCode && displayableStatusMessage(current.StatusMessage) == displayableStatusMessage(first.StatusMessage) {
 		return
 	}
 	priorCopy := *first
+	priorCopy.StatusMessage = displayableStatusMessage(first.StatusMessage)
 	priorCopy.Prior = nil
 	priorCopy.Cause = nil
 	current.Prior = &priorCopy
@@ -280,40 +281,42 @@ func newNotFoundError(opErr *OperationError, rawReason string, firstFailure *Ope
 	}
 }
 
+// displayableStatusMessage returns the first bounded, user-facing summary line
+// from a Cloud Control status or error message so trailing detail lines (such
+// as request dumps) never surface in Terraform diagnostics or prior_failure
+// summaries.
+func displayableStatusMessage(text string) string {
+	return firstDisplayableLine(text, false)
+}
+
 // displayableNotFoundReason extracts a single bounded, user-facing reason line
-// from a NotFound message so trailing detail lines (such as request dumps)
-// never surface in Terraform diagnostics.
+// from a NotFound message, skipping the generic "couldn't find resource"
+// placeholder and stopping at the first displayable line so trailing detail
+// lines (even if they reference HandlerErrorCode: NotFound) are never promoted.
 func displayableNotFoundReason(text string) string {
+	return firstDisplayableLine(text, true)
+}
+
+func firstDisplayableLine(text string, skipGenericNotFound bool) string {
 	if text == "" {
 		return ""
 	}
 	normalized := strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
-	lines := strings.Split(normalized, "\n")
-	for _, line := range lines {
-		if strings.Contains(line, cloudControlNotFoundHandlerErrorCode) {
-			if reason := normalizeNotFoundLine(line); reason != "" {
-				return reason
-			}
+	for _, line := range strings.Split(normalized, "\n") {
+		msg := strings.Join(strings.Fields(strings.TrimSpace(line)), " ")
+		if msg == "" {
+			continue
 		}
-	}
-	for _, line := range lines {
-		if reason := normalizeNotFoundLine(line); reason != "" {
-			return reason
+		if skipGenericNotFound && msg == "couldn't find resource" {
+			continue
 		}
+		const maxDisplayableStatusLen = 512
+		if runes := []rune(msg); len(runes) > maxDisplayableStatusLen {
+			msg = string(runes[:maxDisplayableStatusLen]) + "..."
+		}
+		return msg
 	}
 	return ""
-}
-
-func normalizeNotFoundLine(line string) string {
-	msg := strings.Join(strings.Fields(strings.TrimSpace(line)), " ")
-	if msg == "" || msg == "couldn't find resource" {
-		return ""
-	}
-	const maxNotFoundReasonLen = 512
-	if runes := []rune(msg); len(runes) > maxNotFoundReasonLen {
-		msg = string(runes[:maxNotFoundReasonLen]) + "..."
-	}
-	return msg
 }
 
 // submission is the normalized view of a Create/Update/Delete response.

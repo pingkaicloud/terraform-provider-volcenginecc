@@ -526,6 +526,16 @@ func TestCreateVKENodePoolRealSDKFullHandlerFailedFormat(t *testing.T) {
 			message:       fullDuplicateMsg,
 			expectNameHit: false,
 		},
+		"sync HTTP 409 standalone HandlerErrorCode Duplicate line": {
+			asyncMode:     false,
+			message:       "The specified name already exists in cluster.\n(HandlerErrorCode: Duplicate)",
+			expectNameHit: false,
+		},
+		"async GetTask unicode before Handler returned status FAILED Conflict.Name": {
+			asyncMode:     true,
+			message:       "an error occurred when calling CreateResource operation: Volcengine::VKE::ẞNodePool Handler returned status FAILED: ResourceConflict: Conflict.Name: The specified name conflicts with existing NodePool.(HandlerErrorCode: ResourceConflict)",
+			expectNameHit: true,
+		},
 	}
 
 	for name, tc := range cases {
@@ -716,6 +726,11 @@ func TestCloudControlRealSDKNotFoundDiagnosticSanitizesTrailingDetails(t *testin
 			async:   false,
 			code:    "InvalidCluster.NotFound",
 			message: reason + "\nrequest_detail=" + privateDetail,
+		},
+		"sync HTTP 404 where request_detail repeats HandlerErrorCode marker": {
+			async:   false,
+			code:    "NotFound",
+			message: reason + "\nrequest_detail=" + privateDetail + " (HandlerErrorCode: NotFound)",
 		},
 		"async GetTask NotFound with HandlerErrorCode marker": {
 			async:   true,

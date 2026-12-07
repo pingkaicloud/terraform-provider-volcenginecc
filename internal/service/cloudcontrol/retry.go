@@ -78,15 +78,19 @@ func isNameConflictCode(code string) bool {
 //     "an error occurred when calling CreateResource operation: Volcengine::VKE::NodePool Handler returned status FAILED: ResourceConflict: Conflict.Name: ..."
 //     "Volcengine::VKE::NodePool Handler returned status FAILED: Conflict.Name: ..."
 //     "Handler returned status FAILED: Duplicate: ..."
-//   - compatibility marker:
+//   - compatibility marker on the header line or on its own standalone line:
 //     "... (HandlerErrorCode: Duplicate)"
+//     "description\n(HandlerErrorCode: Duplicate)"
 func extractErrorCodes(text string) []string {
 	s := strings.TrimSpace(text)
 	if s == "" {
 		return nil
 	}
 
-	header, handlerCode := splitHandlerErrorCode(firstLine(s))
+	normalized := strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+	lines := strings.Split(normalized, "\n")
+
+	header, handlerCode := splitHandlerErrorCode(strings.TrimSpace(lines[0]))
 	var codes []string
 	if handlerCode != "" {
 		codes = append(codes, handlerCode)
@@ -99,15 +103,13 @@ func extractErrorCodes(text string) []string {
 		innerCodes, _ := parseLeadingErrorCodes(inner)
 		codes = append(codes, innerCodes...)
 	}
-	return codes
-}
 
-func firstLine(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	if idx := strings.IndexAny(s, "\r\n"); idx >= 0 {
-		s = s[:idx]
+	for _, line := range lines[1:] {
+		if code := parseStandaloneHandlerErrorCode(line); code != "" {
+			codes = append(codes, code)
+		}
 	}
-	return strings.TrimSpace(s)
+	return codes
 }
 
 func parseLeadingErrorCodes(s string) ([]string, string) {
@@ -148,12 +150,11 @@ func parseLeadingErrorCodes(s string) ([]string, string) {
 // "Volcengine::VKE::NodePool Handler returned status FAILED: ...").
 func unwrapCloudControlStatusPrefix(s string) (string, bool) {
 	s = strings.TrimSpace(s)
-	lower := strings.ToLower(s)
 	for _, marker := range []string{
 		"handler returned status failed:",
 		"status failed:",
 	} {
-		idx := strings.Index(lower, marker)
+		idx := indexFoldASCII(s, marker)
 		if idx < 0 {
 			continue
 		}
@@ -168,7 +169,7 @@ func isCloudControlStatusWrapperPrefix(prefix string) bool {
 	if prefix == "" {
 		return true
 	}
-	if strings.HasPrefix(strings.ToLower(prefix), "an error occurred when calling ") {
+	if hasPrefixFoldASCII(prefix, "an error occurred when calling ") {
 		return true
 	}
 	return !strings.ContainsAny(prefix, " \t") && strings.Contains(prefix, "::")
@@ -176,7 +177,7 @@ func isCloudControlStatusWrapperPrefix(prefix string) bool {
 
 func splitHandlerErrorCode(text string) (string, string) {
 	const prefix = "(handlererrorcode:"
-	idx := strings.Index(strings.ToLower(text), prefix)
+	idx := indexFoldASCII(text, prefix)
 	if idx < 0 {
 		return text, ""
 	}
@@ -191,6 +192,62 @@ func splitHandlerErrorCode(text string) (string, string) {
 		return before, ""
 	}
 	return before, candidate
+}
+
+func parseStandaloneHandlerErrorCode(line string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(line), ".")
+	const prefix = "(handlererrorcode:"
+	if !hasPrefixFoldASCII(trimmed, prefix) || !strings.HasSuffix(trimmed, ")") {
+		return ""
+	}
+	candidate := strings.TrimSpace(trimmed[len(prefix) : len(trimmed)-1])
+	if !isErrorCodeToken(candidate) {
+		return ""
+	}
+	return candidate
+}
+
+// indexFoldASCII returns the byte offset of the first ASCII case-insensitive
+// match of asciiNeedle inside s, or -1 if absent. Matching directly on s's
+// bytes avoids UTF-8 offset shifts when non-ASCII runes change byte length
+// under strings.ToLower (e.g. 'ẞ' -> 'ß', 'İ' -> "i\u0307").
+func indexFoldASCII(s, asciiNeedle string) int {
+	n := len(asciiNeedle)
+	if n == 0 {
+		return 0
+	}
+	if n > len(s) {
+		return -1
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		if equalFoldASCII(s[i:i+n], asciiNeedle) {
+			return i
+		}
+	}
+	return -1
+}
+
+func hasPrefixFoldASCII(s, asciiPrefix string) bool {
+	return len(s) >= len(asciiPrefix) && equalFoldASCII(s[:len(asciiPrefix)], asciiPrefix)
+}
+
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
 }
 
 func isErrorCodeToken(s string) bool {
