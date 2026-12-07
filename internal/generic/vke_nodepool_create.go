@@ -241,6 +241,15 @@ func extractVKENodePoolTarget(targetState *map[string]any) (vkeNodePoolTarget, b
 
 func findVKENodePoolByClusterAndName(ctx context.Context, api vkeNodePoolCloudControlAPI, region, clusterID, name string) (string, *vkeNodePoolSnapshot, bool, error) {
 	prefix := clusterID + "|"
+	// Volcengine::VKE::NodePool declares /properties/ClusterId and
+	// /properties/Name as filterableProperties in its Cloud Control schema, so
+	// narrow results server-side to avoid missing pools beyond the 25-page cap
+	// in large multi-cluster regions, then verify exact ClusterId and Name
+	// locally.
+	filter := map[string]any{
+		"ClusterId": clusterID,
+		"Name":      name,
+	}
 	var nextToken *string
 	seenTokens := make(map[string]struct{})
 
@@ -253,6 +262,7 @@ func findVKENodePoolByClusterAndName(ctx context.Context, api vkeNodePoolCloudCo
 			RegionID:   util.StringPtr(region),
 			MaxResults: vkeNodePoolListPageSize,
 			NextToken:  nextToken,
+			Filter:     &filter,
 		})
 		if err != nil {
 			return "", nil, false, &vkeNodePoolLookupError{operation: "ListResources", reason: "api_error", err: err}

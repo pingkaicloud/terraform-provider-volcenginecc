@@ -30,10 +30,11 @@ type fakeVKENodePoolCC struct {
 	createErrs     []error
 	createTokens   []string
 
-	listPages []*cloudcontrol.ListResourceOutput
-	listErr   error
-	listBlock <-chan struct{}
-	listCalls int
+	listPages   []*cloudcontrol.ListResourceOutput
+	listErr     error
+	listBlock   <-chan struct{}
+	listCalls   int
+	listFilters []map[string]any
 
 	getProps map[string]string
 	getErrs  map[string]error
@@ -94,6 +95,15 @@ func (f *fakeVKENodePoolCC) ListResourceWithContext(_ context.Context, in *cloud
 	f.mu.Lock()
 	block := f.listBlock
 	f.listCalls++
+	if in != nil && in.Filter != nil {
+		copied := make(map[string]any, len(*in.Filter))
+		for k, v := range *in.Filter {
+			copied[k] = v
+		}
+		f.listFilters = append(f.listFilters, copied)
+	} else {
+		f.listFilters = append(f.listFilters, nil)
+	}
 	listErr := f.listErr
 	pages := f.listPages
 	f.mu.Unlock()
@@ -291,6 +301,46 @@ func TestCreateVKENodePoolConflictNameEnrichesDiagnosticAndPreservesPrior(t *tes
 	}
 	if len(f.createTokens) != 2 {
 		t.Fatalf("createTokens = %v, want 2 (replayed stable + single fresh attempt)", f.createTokens)
+	}
+	if len(f.listFilters) == 0 || f.listFilters[0]["ClusterId"] != "cd-1" || f.listFilters[0]["Name"] != "pool-admin" {
+		t.Fatalf("ListResources must pass ClusterId and Name server-side filter, got %+v", f.listFilters)
+	}
+}
+
+func TestFindVKENodePoolServerFilterNarrowsLargeRegionAndVerifiesExactNameLocally(t *testing.T) {
+	t.Parallel()
+	f := newFakeVKENodePoolCC()
+	// Simulate server-side Name filter returning both a fuzzy-matched sibling
+	// name ("pool-admin-alt0") and the exact target ("pool-admin") on page 1,
+	// even though the region has >500 total pools.
+	f.listPages = []*cloudcontrol.ListResourceOutput{{
+		ResourceDescriptions: []*cloudcontrol.ResourceDescriptionForListResourceOutput{
+			{Identifier: util.StringPtr("cd-1|pd-fuzzy")},
+			{Identifier: util.StringPtr("cd-1|pd-exact")},
+		},
+	}}
+	f.getProps["cd-1|pd-fuzzy"] = mustJSON(t, map[string]any{
+		"ClusterId":  "cd-1",
+		"NodePoolId": "pd-fuzzy",
+		"Name":       "pool-admin-alt0",
+		"Status":     map[string]any{"Phase": "Running"},
+	})
+	f.getProps["cd-1|pd-exact"] = mustJSON(t, map[string]any{
+		"ClusterId":  "cd-1",
+		"NodePoolId": "pd-exact",
+		"Name":       "pool-admin",
+		"Status":     map[string]any{"Phase": "Failed", "Conditions": []map[string]any{{"Type": "Unknown"}}},
+		"NodeStatistics": map[string]any{
+			"TotalCount": 0,
+		},
+	})
+
+	id, snap, found, err := findVKENodePoolByClusterAndName(context.Background(), f, "cn-beijing", "cd-1", "pool-admin")
+	if err != nil || !found || id != "cd-1|pd-exact" || snap == nil || snap.Name != "pool-admin" {
+		t.Fatalf("got id=%q found=%t snap=%+v err=%v, want cd-1|pd-exact", id, found, snap, err)
+	}
+	if len(f.listFilters) != 1 || f.listFilters[0]["ClusterId"] != "cd-1" || f.listFilters[0]["Name"] != "pool-admin" {
+		t.Fatalf("listFilters = %+v, want ClusterId=cd-1 Name=pool-admin", f.listFilters)
 	}
 }
 

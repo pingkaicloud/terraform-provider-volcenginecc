@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-log/tflog"
@@ -138,12 +139,27 @@ func (e *OperationError) Error() string {
 	if e.Prior == nil {
 		return msg
 	}
+	return fmt.Sprintf("%s (%s)", msg, formatPriorFailure(e.Prior))
+}
+
+func formatPriorFailure(prior *OperationError) string {
 	priorTime := "-"
-	if !e.Prior.EventTime.IsZero() {
-		priorTime = e.Prior.EventTime.Format(time.RFC3339)
+	if !prior.EventTime.IsZero() {
+		priorTime = prior.EventTime.Format(time.RFC3339)
 	}
-	return fmt.Sprintf("%s (prior_failure: task_id=%q request_id=%q error_code=%q status_message=%q event_time=%s class=%s)",
-		msg, e.Prior.TaskID, e.Prior.RequestID, e.Prior.ErrorCode, e.Prior.StatusMessage, priorTime, e.Prior.Class)
+	return fmt.Sprintf("prior_failure: task_id=%q request_id=%q error_code=%q status_message=%q event_time=%s class=%s",
+		prior.TaskID, prior.RequestID, prior.ErrorCode, prior.StatusMessage, priorTime, prior.Class)
+}
+
+func wrapWithPriorFailure(err error, first *OperationError) error {
+	if err == nil || first == nil {
+		return err
+	}
+	var opErr *OperationError
+	if errors.As(err, &opErr) {
+		return err
+	}
+	return fmt.Errorf("%w (%s)", err, formatPriorFailure(first))
 }
 
 func attachPriorFailure(current, first *OperationError) {
@@ -161,7 +177,7 @@ func attachPriorFailure(current, first *OperationError) {
 
 func normalizeSubmitError(op Operation, attempt int, firstFailure *OperationError, lastErr, err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return wrapLast(err, lastErr)
+		return wrapLast(err, wrapWithPriorFailure(lastErr, firstFailure))
 	}
 	var rf volcengineerr.RequestFailure
 	if errors.As(err, &rf) {
@@ -194,7 +210,7 @@ func normalizeSubmitError(op Operation, attempt int, firstFailure *OperationErro
 		attachPriorFailure(opErr, firstFailure)
 		return opErr
 	}
-	return wrapLast(err, lastErr)
+	return wrapLast(err, wrapWithPriorFailure(lastErr, firstFailure))
 }
 
 func wrapNotFoundSubmitError(op Operation, attempt int, firstFailure *OperationError, err error) error {
@@ -216,6 +232,9 @@ func wrapNotFoundSubmitError(op Operation, attempt int, firstFailure *OperationE
 		if errors.As(err, &ve) {
 			opErr.ErrorCode = ve.Code()
 			opErr.StatusMessage = ve.Message()
+		} else if msg := compatNotFoundMessage(err); msg != "" {
+			opErr.ErrorCode = "NotFound"
+			opErr.StatusMessage = msg
 		}
 	}
 	attachPriorFailure(opErr, firstFailure)
@@ -223,6 +242,29 @@ func wrapNotFoundSubmitError(op Operation, attempt int, firstFailure *OperationE
 		LastError: opErr,
 		Message:   opErr.Error(),
 	}
+}
+
+// compatNotFoundMessage preserves the reason from non-SDK compatibility
+// NotFound errors (such as "missing required cluster (HandlerErrorCode: NotFound)")
+// as a bounded single-line status message.
+func compatNotFoundMessage(err error) string {
+	raw := err
+	var nf *tfresource.NotFoundError
+	if errors.As(err, &nf) && nf.LastError != nil {
+		raw = nf.LastError
+	}
+	if raw == nil {
+		return ""
+	}
+	msg := strings.Join(strings.Fields(strings.TrimSpace(raw.Error())), " ")
+	if msg == "" || msg == "couldn't find resource" {
+		return ""
+	}
+	const maxCompatNotFoundMessageLen = 256
+	if runes := []rune(msg); len(runes) > maxCompatNotFoundMessageLen {
+		msg = string(runes[:maxCompatNotFoundMessageLen]) + "..."
+	}
+	return msg
 }
 
 // submission is the normalized view of a Create/Update/Delete response.
@@ -274,6 +316,9 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 			// The request may or may not have been accepted; keep the same token so
 			// a resubmission is idempotent against the server.
 			lastErr = err
+			if attempt == timing.MaxAttempts {
+				break
+			}
 			tflog.Warn(ctx, "Cloud Control submission failed, retrying with the same token", map[string]interface{}{
 				"operation": string(op.Kind),
 				"type":      op.TypeName,
@@ -282,7 +327,7 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 				"error":     err.Error(),
 			})
 			if err := sleep(ctx, backoff); err != nil {
-				return nil, wrapLast(err, lastErr)
+				return nil, wrapLast(err, wrapWithPriorFailure(lastErr, firstFailure))
 			}
 			backoff = nextBackoff(backoff, timing.MaxBackoff)
 			continue
@@ -306,11 +351,11 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 			return &Result{Event: &event, TaskID: taskID, Attempts: attempt}, nil
 		case base.IN_PROGRESS, base.PENDING:
 			if taskID == "" {
-				return nil, fmt.Errorf("Cloud Control %s returned %s without a task ID (request_id=%q)", op.Kind, status, sub.requestID)
+				return nil, wrapWithPriorFailure(fmt.Errorf("Cloud Control %s returned %s without a task ID (request_id=%q)", op.Kind, status, sub.requestID), firstFailure)
 			}
 			polled, err := awaitTask(ctx, api, taskID, timing)
 			if err != nil {
-				return nil, err
+				return nil, wrapWithPriorFailure(err, firstFailure)
 			}
 			if util.ToString(polled.OperationStatus) == base.SUCCESS {
 				return &Result{Event: polled, TaskID: taskID, Attempts: attempt}, nil
@@ -319,7 +364,7 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 		case base.FAILED:
 			// handled below
 		default:
-			return nil, fmt.Errorf("Cloud Control %s returned an unexpected status: status=%q request_id=%q task_id=%q", op.Kind, status, sub.requestID, taskID)
+			return nil, wrapWithPriorFailure(fmt.Errorf("Cloud Control %s returned an unexpected status: status=%q request_id=%q task_id=%q", op.Kind, status, sub.requestID, taskID), firstFailure)
 		}
 
 		// FAILED verdict, either synchronous or after polling.
@@ -386,7 +431,7 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 	if lastErr == nil {
 		lastErr = fmt.Errorf("Cloud Control %s exhausted %d attempts", op.Kind, timing.MaxAttempts)
 	}
-	return nil, lastErr
+	return nil, wrapWithPriorFailure(lastErr, firstFailure)
 }
 
 func (op Operation) validate() error {

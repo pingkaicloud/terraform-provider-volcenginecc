@@ -593,20 +593,25 @@ func TestClassifyFailure(t *testing.T) {
 		ev   cloudcontrol.ProgressEvent
 		want FailureClass
 	}{
-		"invalid lock in status message only": {failed("t", "InvalidRequest", "InvalidRequest: InvalidEndpointService.InvalidLock: refused", now), FailureRetryable},
-		"resource conflict code":              {failed("t", "ResourceConflict", "", now), FailureRetryable},
-		"transient state conflict":            {failed("t", "ResourceConflict", "ResourceConflict: Conflict.InvalidState: updating", now), FailureRetryable},
-		"vke nodepool name conflict":          {failed("t", "ResourceConflict", "ResourceConflict: Conflict.Name: The specified name conflicts with existing NodePool.", now), FailureTerminal},
-		"conflict.name code":                  {failed("t", "Conflict.Name", "", now), FailureTerminal},
-		"already exists":                      {failed("t", "ResourceConflict", "InvalidName.AlreadyExists: exists", now), FailureTerminal},
-		"duplicate code":                      {failed("t", "Duplicate.Name", "duplicate name", now), FailureTerminal},
-		"flow limit":                          {failed("t", "AccountFlowLimitExceeded", "", now), FailureRetryable},
-		"internal error":                      {failed("t", "InternalError", "", now), FailureRetryable},
-		"access denied":                       {failed("t", "AccessDenied", "AccessDenied", now), FailureTerminal},
-		"invalid parameter":                   {failed("t", "InvalidParameter", "InvalidParameter: bad", now), FailureTerminal},
-		"quota":                               {failed("t", "QuotaExceed.EndpointEachVpc", "", now), FailureTerminal},
-		"not found":                           {failed("t", "InvalidVpc.NotFound", "", now), FailureNotFound},
-		"empty":                               {event(base.FAILED, "t", now), FailureTerminal},
+		"invalid lock in status message only":             {failed("t", "InvalidRequest", "InvalidRequest: InvalidEndpointService.InvalidLock: refused", now), FailureRetryable},
+		"resource conflict code":                          {failed("t", "ResourceConflict", "", now), FailureRetryable},
+		"transient state conflict":                        {failed("t", "ResourceConflict", "ResourceConflict: Conflict.InvalidState: updating", now), FailureRetryable},
+		"vke nodepool name conflict":                      {failed("t", "ResourceConflict", "ResourceConflict: Conflict.Name: The specified name conflicts with existing NodePool.", now), FailureTerminal},
+		"conflict.name code":                              {failed("t", "Conflict.Name", "", now), FailureTerminal},
+		"already exists":                                  {failed("t", "ResourceConflict", "InvalidName.AlreadyExists: exists", now), FailureTerminal},
+		"duplicate code":                                  {failed("t", "Duplicate.Name", "duplicate name", now), FailureTerminal},
+		"resource conflict with inner duplicate prefix":   {failed("t", "ResourceConflict", "Duplicate: name already exists", now), FailureTerminal},
+		"resource conflict with chained duplicate prefix": {failed("t", "ResourceConflict", "ResourceConflict: Duplicate: name already exists", now), FailureTerminal},
+		"handler error code duplicate":                    {failed("t", "ResourceConflict", "failed (HandlerErrorCode: Duplicate)", now), FailureTerminal},
+		"transient conflict mentioning alreadyexists":     {failed("t", "ResourceConflict", "ResourceConflict: Conflict.InvalidState: nodepool alreadyexists is updating", now), FailureRetryable},
+		"transient conflict with alreadyexists single":    {failed("t", "ResourceConflict", "ResourceConflict: Conflict.InvalidState: alreadyexists", now), FailureRetryable},
+		"flow limit":                                      {failed("t", "AccountFlowLimitExceeded", "", now), FailureRetryable},
+		"internal error":                                  {failed("t", "InternalError", "", now), FailureRetryable},
+		"access denied":                                   {failed("t", "AccessDenied", "AccessDenied", now), FailureTerminal},
+		"invalid parameter":                               {failed("t", "InvalidParameter", "InvalidParameter: bad", now), FailureTerminal},
+		"quota":                                           {failed("t", "QuotaExceed.EndpointEachVpc", "", now), FailureTerminal},
+		"not found":                                       {failed("t", "InvalidVpc.NotFound", "", now), FailureNotFound},
+		"empty":                                           {event(base.FAILED, "t", now), FailureTerminal},
 	}
 	for name, c := range cases {
 		if got := classifyFailure(&c.ev); got != c.want {
@@ -658,6 +663,12 @@ func TestIsRetryableTransportError(t *testing.T) {
 	}
 	if isRetryableTransportError(volcengineerr.NewRequestFailure(volcengineerr.New("ResourceConflict", "Conflict.Name: exists", nil), 409, "r")) {
 		t.Fatal("409 Conflict.Name must not be retryable")
+	}
+	if isRetryableTransportError(volcengineerr.NewRequestFailure(volcengineerr.New("ResourceConflict", "Duplicate: name already in use", nil), 409, "r")) {
+		t.Fatal("409 ResourceConflict with Duplicate: message must not be retryable")
+	}
+	if !isRetryableTransportError(volcengineerr.NewRequestFailure(volcengineerr.New("ResourceConflict", "Conflict.InvalidState: resource alreadyexists is updating", nil), 409, "r")) {
+		t.Fatal("409 transient conflict mentioning resource name alreadyexists must remain retryable")
 	}
 	if isRetryableTransportError(context.Canceled) {
 		t.Fatal("cancellation must not be retried")
@@ -829,6 +840,156 @@ func TestRunFinalNotFoundPreservesPriorFailure(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "InvalidCluster.NotFound") || !strings.Contains(err.Error(), "prior_failure:") || !strings.Contains(err.Error(), "QuotaExceeded") {
 			t.Fatalf("sync Create 404 Error() missing details: %q", err.Error())
+		}
+	})
+
+	t.Run("text compatibility NotFound preserves reason", func(t *testing.T) {
+		f := newFakeCC()
+		f.submitErrs = []error{
+			errors.New("missing required cluster (HandlerErrorCode: NotFound)"),
+		}
+
+		state := map[string]any{"ClusterId": "cd-gone", "Name": "pool-a"}
+		_, err := Run(context.Background(), f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-compat-nf"),
+			Timing:      fastTiming(),
+		})
+		if !tfresource.NotFound(err) {
+			t.Fatalf("error = %v, want NotFoundError", err)
+		}
+		var opErr *OperationError
+		if !errors.As(err, &opErr) || opErr.Class != FailureNotFound || opErr.ErrorCode != "NotFound" {
+			t.Fatalf("compat NotFound unexpected OperationError: %+v", opErr)
+		}
+		if !strings.Contains(opErr.StatusMessage, "missing required cluster") || !strings.Contains(err.Error(), "missing required cluster") {
+			t.Fatalf("compat NotFound lost concrete reason: opErr=%+v err=%q", opErr, err.Error())
+		}
+	})
+}
+
+func TestRunPreservesPriorFailureOn503ExhaustionAndGetTask403(t *testing.T) {
+	t.Parallel()
+	t.Run("replayed QuotaExceeded followed by 503 exhaustion preserves both", func(t *testing.T) {
+		f := newFakeCC()
+		stable := CreateOperationToken("Volcengine::VKE::NodePool", "uid-503-exhaust")
+		old := time.Now().Add(-10 * time.Minute)
+		f.byToken[stable] = failed("task-quota", "QuotaExceeded", "QuotaExceeded: group-max-number reached", old)
+		err503 := volcengineerr.NewRequestFailure(volcengineerr.New("ServiceUnavailable", "backend unavailable", nil), 503, "req-503")
+		f.submitErrs = []error{nil, err503, err503, err503}
+
+		state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+		_, err := Run(context.Background(), f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: stable,
+			Timing:      fastTiming(),
+		})
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		var rf volcengineerr.RequestFailure
+		if !errors.As(err, &rf) || rf.StatusCode() != 503 {
+			t.Fatalf("must preserve original 503 RequestFailure via Unwrap: %v", err)
+		}
+		if !strings.Contains(err.Error(), "prior_failure:") || !strings.Contains(err.Error(), "QuotaExceeded") || !strings.Contains(err.Error(), "task-quota") {
+			t.Fatalf("503 exhaustion lost prior failure context: %q", err.Error())
+		}
+	})
+
+	t.Run("replayed QuotaExceeded followed by GetTask 403 preserves both", func(t *testing.T) {
+		f := newFakeCC()
+		stable := CreateOperationToken("Volcengine::VKE::NodePool", "uid-gettask-403")
+		old := time.Now().Add(-10 * time.Minute)
+		f.byToken[stable] = failed("task-quota", "QuotaExceeded", "QuotaExceeded: group-max-number reached", old)
+		f.verdicts = []cloudcontrol.ProgressEvent{
+			event(base.IN_PROGRESS, "task-new", time.Now()),
+		}
+		f.getErrs = []error{
+			volcengineerr.NewRequestFailure(volcengineerr.New("AccessDenied", "forbidden", nil), 403, "req-403"),
+		}
+
+		state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+		_, err := Run(context.Background(), f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: stable,
+			Timing:      fastTiming(),
+		})
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		var rf volcengineerr.RequestFailure
+		if !errors.As(err, &rf) || rf.StatusCode() != 403 {
+			t.Fatalf("must preserve original 403 RequestFailure via Unwrap: %v", err)
+		}
+		if !strings.Contains(err.Error(), "prior_failure:") || !strings.Contains(err.Error(), "QuotaExceeded") || !strings.Contains(err.Error(), "task-quota") {
+			t.Fatalf("GetTask 403 lost prior failure context: %q", err.Error())
+		}
+	})
+}
+
+func TestRunConflictCodePrecision(t *testing.T) {
+	t.Parallel()
+	t.Run("async ResourceConflict with Duplicate prefix stops on attempt 1", func(t *testing.T) {
+		f := newFakeCC()
+		f.verdicts = []cloudcontrol.ProgressEvent{
+			failed("task-dup", "ResourceConflict", "Duplicate: name already exists", time.Now()),
+		}
+		state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+		_, err := Run(context.Background(), f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-dup-async"),
+			Timing:      fastTiming(),
+		})
+		var opErr *OperationError
+		if !errors.As(err, &opErr) || opErr.Class != FailureTerminal || f.submits != 1 {
+			t.Fatalf("Duplicate prefix must stop immediately: submits=%d opErr=%+v err=%v", f.submits, opErr, err)
+		}
+	})
+
+	t.Run("sync 409 ResourceConflict with Duplicate prefix stops on attempt 1", func(t *testing.T) {
+		f := newFakeCC()
+		f.submitErrs = []error{
+			volcengineerr.NewRequestFailure(volcengineerr.New("ResourceConflict", "Duplicate: name already exists", nil), 409, "req-dup"),
+		}
+		state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+		_, err := Run(context.Background(), f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-dup-sync"),
+			Timing:      fastTiming(),
+		})
+		var opErr *OperationError
+		if !errors.As(err, &opErr) || opErr.Class != FailureTerminal || f.submits != 1 {
+			t.Fatalf("sync 409 Duplicate prefix must stop immediately: submits=%d opErr=%+v err=%v", f.submits, opErr, err)
+		}
+	})
+
+	t.Run("transient conflict mentioning resource name alreadyexists retries and succeeds", func(t *testing.T) {
+		f := newFakeCC()
+		f.verdicts = []cloudcontrol.ProgressEvent{
+			failed("task-lock", "ResourceConflict", "ResourceConflict: Conflict.InvalidState: nodepool alreadyexists is updating", time.Now()),
+			event(base.SUCCESS, "task-ok", time.Now()),
+		}
+		res, err := Run(context.Background(), f, deleteOp(fastTiming()))
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if res.TaskID != "task-ok" || f.submits != 2 {
+			t.Fatalf("expected retry and success, got task=%q submits=%d", res.TaskID, f.submits)
 		}
 	})
 }

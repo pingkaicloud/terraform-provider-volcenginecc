@@ -34,16 +34,114 @@ const (
 	FailureTerminal FailureClass = "terminal"
 )
 
-// terminalConflictMarkers identify permanent existence or naming conflicts
-// that Cloud Control frequently surfaces under a generic ErrorCode such as
-// "ResourceConflict". Retrying them with fresh client tokens cannot make
-// progress until the conflicting resource is removed or renamed.
-var terminalConflictMarkers = []string{
-	"conflict.name",
-	"alreadyexists",
-	"alreadyexist",
-	"duplicate.",
-	".duplicate",
+// isTerminalConflictCode reports whether a single extracted Cloud Control /
+// service error code identifies a permanent naming or existence conflict.
+// Matching only structured error codes (rather than raw substrings across free
+// text) avoids both missing bare "Duplicate: ..." codes and false-triggering on
+// resource names like "alreadyexists" inside transient conflict messages.
+func isTerminalConflictCode(code string) bool {
+	lower := strings.ToLower(strings.TrimSpace(code))
+	if lower == "" {
+		return false
+	}
+	if isNameConflictCode(lower) {
+		return true
+	}
+	if lower == "alreadyexists" || lower == "alreadyexist" || lower == "duplicate" {
+		return true
+	}
+	for _, seg := range strings.Split(lower, ".") {
+		if seg == "" {
+			continue
+		}
+		if seg == "duplicate" ||
+			strings.HasSuffix(seg, "alreadyexists") ||
+			strings.HasSuffix(seg, "alreadyexist") {
+			return true
+		}
+	}
+	return false
+}
+
+func isNameConflictCode(code string) bool {
+	lower := strings.ToLower(strings.TrimSpace(code))
+	return lower == "conflict.name" || strings.HasSuffix(lower, ".conflict.name")
+}
+
+// extractErrorCodes pulls structured error code tokens from a Cloud Control
+// ErrorCode or StatusMessage without scanning free-text descriptions:
+//   - colon-delimited leading code chain: "CodeA: CodeB: free text..."
+//   - two-code pair without trailing description: "CodeA: CodeB"
+//   - bare single code token: "Conflict.Name", "Duplicate"
+//   - compatibility marker: "(HandlerErrorCode: <Code>)"
+func extractErrorCodes(text string) []string {
+	s := strings.TrimSpace(text)
+	if s == "" {
+		return nil
+	}
+	var codes []string
+	rem := s
+	for {
+		idx := strings.IndexByte(rem, ':')
+		if idx < 0 {
+			break
+		}
+		candidate := strings.TrimSpace(rem[:idx])
+		if !isErrorCodeToken(candidate) {
+			break
+		}
+		codes = append(codes, candidate)
+		rem = strings.TrimSpace(rem[idx+1:])
+	}
+	// Accept a bare code ("Duplicate") or second code in "OuterCode: InnerCode"
+	// when no trailing description follows. Do not accept a single trailing
+	// word after two or more codes (e.g. "ResourceConflict: Conflict.State: updating").
+	if len(codes) <= 1 && isErrorCodeToken(rem) {
+		codes = append(codes, rem)
+	}
+	if handlerCode := extractHandlerErrorCode(s); handlerCode != "" {
+		codes = append(codes, handlerCode)
+	}
+	return codes
+}
+
+func extractHandlerErrorCode(text string) string {
+	const prefix = "(HandlerErrorCode:"
+	idx := strings.Index(text, prefix)
+	if idx < 0 {
+		return ""
+	}
+	rest := text[idx+len(prefix):]
+	end := strings.IndexByte(rest, ')')
+	if end < 0 {
+		return ""
+	}
+	candidate := strings.TrimSpace(rest[:end])
+	if !isErrorCodeToken(candidate) {
+		return ""
+	}
+	return candidate
+}
+
+func isErrorCodeToken(s string) bool {
+	if s == "" || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+			continue
+		}
+		if !isLetter && !isDigit && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // retryableMarkers are matched case-insensitively against the ErrorCode and
@@ -108,15 +206,8 @@ func isTerminalConflictEvent(event *cloudcontrol.ProgressEvent) bool {
 }
 
 func isTerminalConflictText(text string) bool {
-	lower := strings.ToLower(strings.TrimSpace(text))
-	if lower == "" {
-		return false
-	}
-	if lower == "duplicate" {
-		return true
-	}
-	for _, marker := range terminalConflictMarkers {
-		if strings.Contains(lower, marker) {
+	for _, code := range extractErrorCodes(text) {
+		if isTerminalConflictCode(code) {
 			return true
 		}
 	}
@@ -142,7 +233,12 @@ func IsNameConflictError(err error) bool {
 }
 
 func isNameConflictText(text string) bool {
-	return strings.Contains(strings.ToLower(text), "conflict.name")
+	for _, code := range extractErrorCodes(text) {
+		if isNameConflictCode(code) {
+			return true
+		}
+	}
+	return false
 }
 
 func isRetryableCode(text string) bool {
