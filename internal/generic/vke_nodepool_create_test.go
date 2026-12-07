@@ -24,6 +24,7 @@ import (
 	"github.com/volcengine/terraform-provider-volcenginecc/internal/base"
 	"github.com/volcengine/terraform-provider-volcenginecc/internal/cloudcontrol"
 	tfcloudcontrol "github.com/volcengine/terraform-provider-volcenginecc/internal/service/cloudcontrol"
+	"github.com/volcengine/terraform-provider-volcenginecc/internal/tfresource"
 	"github.com/volcengine/terraform-provider-volcenginecc/internal/util"
 )
 
@@ -629,27 +630,12 @@ func TestCreateVKENodePoolRealSDKFullHandlerFailedFormat(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			// Wrap transport to bypass any ambient HTTP_PROXY env var while
-			// exercising the real volcengine-go-sdk client and unmarshaler.
-			transport := srv.Client().Transport
-			httpClient := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-				return transport.RoundTrip(req)
-			})}
-			cfg := volcengine.NewConfig().
-				WithEndpoint(strings.TrimPrefix(srv.URL, "http://")).
-				WithRegion("cn-beijing").
-				WithDisableSSL(true).
-				WithHTTPClient(httpClient).
-				WithMaxRetries(0).
-				WithCredentials(credentials.NewStaticCredentials("test-ak", "test-sk", ""))
-			sess, err := session.NewSession(cfg)
-			if err != nil {
-				t.Fatalf("session.NewSession: %v", err)
-			}
-			ccClient := cloudcontrol.New(sess)
+			// Exercise the real volcengine-go-sdk client and unmarshaler against the
+			// local httptest server while bypassing any ambient HTTP_PROXY env var.
+			ccClient := newLocalCloudControlClient(t, srv)
 
 			stable := tfcloudcontrol.CreateOperationToken(volcengineVKENodePoolType, "uid-real-sdk-"+name)
-			_, err = createVKENodePoolWithConflictDiagnostic(context.Background(), ccClient, sampleNodePoolCreateOp(stable))
+			_, err := createVKENodePoolWithConflictDiagnostic(context.Background(), ccClient, sampleNodePoolCreateOp(stable))
 			if err == nil {
 				t.Fatal("expected error, got nil")
 			}
@@ -687,4 +673,132 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func newLocalCloudControlClient(t *testing.T, srv *httptest.Server) *cloudcontrol.CloudControl {
+	t.Helper()
+	transport := srv.Client().Transport
+	httpClient := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return transport.RoundTrip(req)
+	})}
+	cfg := volcengine.NewConfig().
+		WithEndpoint(strings.TrimPrefix(srv.URL, "http://")).
+		WithRegion("cn-beijing").
+		WithDisableSSL(true).
+		WithHTTPClient(httpClient).
+		WithMaxRetries(0).
+		WithCredentials(credentials.NewStaticCredentials("test-ak", "test-sk", ""))
+	sess, err := session.NewSession(cfg)
+	if err != nil {
+		t.Fatalf("session.NewSession: %v", err)
+	}
+	return cloudcontrol.New(sess)
+}
+
+func TestCloudControlRealSDKNotFoundDiagnosticSanitizesTrailingDetails(t *testing.T) {
+	t.Parallel()
+	const (
+		reason        = "missing required cluster"
+		privateDetail = "INTERNAL_REQUEST_DETAIL_SHOULD_NOT_SURFACE"
+	)
+
+	cases := map[string]struct {
+		async   bool
+		code    string
+		message string
+	}{
+		"sync HTTP 404 with HandlerErrorCode marker": {
+			async:   false,
+			code:    "NotFound",
+			message: reason + " (HandlerErrorCode: NotFound)\nrequest_detail=" + privateDetail,
+		},
+		"sync HTTP 404 without HandlerErrorCode marker": {
+			async:   false,
+			code:    "InvalidCluster.NotFound",
+			message: reason + "\nrequest_detail=" + privateDetail,
+		},
+		"async GetTask NotFound with HandlerErrorCode marker": {
+			async:   true,
+			code:    "NotFound",
+			message: reason + " (HandlerErrorCode: NotFound)\nrequest_detail=" + privateDetail,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var updateCalls, getTaskCalls int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				meta := map[string]any{"RequestId": "req-notfound-404"}
+				var result any
+				switch r.URL.Query().Get("Action") {
+				case "UpdateResource":
+					updateCalls++
+					if tc.async {
+						result = map[string]any{
+							"OperationStatus": base.IN_PROGRESS,
+							"TaskID":          "task-nf-404",
+							"EventTime":       time.Now().UTC().Format(time.RFC3339),
+						}
+					} else {
+						w.WriteHeader(http.StatusNotFound)
+						meta["Error"] = map[string]any{
+							"Code":    tc.code,
+							"Message": tc.message,
+						}
+					}
+				case "GetTask":
+					getTaskCalls++
+					result = map[string]any{
+						"OperationStatus": base.FAILED,
+						"TaskID":          "task-nf-404",
+						"ErrorCode":       tc.code,
+						"StatusMessage":   tc.message,
+						"EventTime":       time.Now().UTC().Format(time.RFC3339),
+					}
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ResponseMetadata": meta,
+					"Result":           result,
+				})
+			}))
+			defer srv.Close()
+
+			ccClient := newLocalCloudControlClient(t, srv)
+			_, err := tfcloudcontrol.Run(context.Background(), ccClient, tfcloudcontrol.Operation{
+				Kind:          tfcloudcontrol.OperationUpdate,
+				TypeName:      volcengineVKENodePoolType,
+				Region:        "cn-beijing",
+				Identifier:    "cd-1|pd-missing",
+				PatchDocument: []any{map[string]any{"op": "replace", "path": "/Name", "value": "pool-a"}},
+				StableToken:   tfcloudcontrol.UpdateOperationToken(volcengineVKENodePoolType, "cd-1|pd-missing", "[]"),
+				Timing:        fastNodePoolTiming(),
+			})
+			if !tfresource.NotFound(err) {
+				t.Fatalf("error = %v, want NotFoundError", err)
+			}
+			if updateCalls != 1 {
+				t.Fatalf("UpdateResource calls = %d, want 1", updateCalls)
+			}
+			if tc.async && getTaskCalls != 1 {
+				t.Fatalf("GetTask calls = %d, want 1", getTaskCalls)
+			}
+
+			diagDetail := ResourceNotFoundAfterWriteDiag(err).Detail()
+			for _, want := range []string{tc.code, "req-notfound-404", reason} {
+				if !strings.Contains(diagDetail, want) {
+					t.Fatalf("diagnostic %q missing %q", diagDetail, want)
+				}
+			}
+			if tc.async && !strings.Contains(diagDetail, "task-nf-404") {
+				t.Fatalf("async diagnostic %q missing task_id", diagDetail)
+			}
+			if strings.Contains(diagDetail, "request_detail") || strings.Contains(diagDetail, privateDetail) {
+				t.Fatalf("diagnostic leaked trailing detail line: %q", diagDetail)
+			}
+		})
+	}
 }

@@ -89,7 +89,8 @@ type vkeNodePoolLookupResult struct {
 }
 
 // createVKENodePoolWithConflictDiagnostic creates a Volcengine::VKE::NodePool
-// via tfcloudcontrol.Run. If creation fails with Conflict.Name, it performs a
+// via tfcloudcontrol.Run. If creation fails with a terminal naming or existence
+// conflict (such as Conflict.Name, AlreadyExists, or Duplicate), it performs a
 // bounded read-only Cloud Control lookup to attach the conflicting pool's
 // identifier, status phase, conditions, and total node count to the returned
 // error.

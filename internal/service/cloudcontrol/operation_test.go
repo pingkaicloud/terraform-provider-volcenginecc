@@ -605,10 +605,14 @@ func TestClassifyFailure(t *testing.T) {
 		"handler error code duplicate":                    {failed("t", "ResourceConflict", "failed (HandlerErrorCode: Duplicate)", now), FailureTerminal},
 		"full handler failed conflict.name":               {failed("t", "ResourceConflict", "an error occurred when calling CreateResource operation: Volcengine::VKE::NodePool Handler returned status FAILED: ResourceConflict: Conflict.Name: The specified name conflicts with existing NodePool.(HandlerErrorCode: ResourceConflict)", now), FailureTerminal},
 		"full handler failed duplicate":                   {failed("t", "ResourceConflict", "an error occurred when calling CreateResource operation: Volcengine::VKE::NodePool Handler returned status FAILED: ResourceConflict: Duplicate: name already exists.(HandlerErrorCode: ResourceConflict)", now), FailureTerminal},
+		"direct type handler failed conflict.name":        {failed("t", "ResourceConflict", "Volcengine::VKE::NodePool Handler returned status FAILED: ResourceConflict: Conflict.Name: exists", now), FailureTerminal},
+		"outer code plus full handler failed conflict":    {failed("t", "ResourceConflict", "ResourceConflict: an error occurred when calling CreateResource operation: Volcengine::VKE::NodePool Handler returned status FAILED: ResourceConflict: Conflict.Name: exists", now), FailureTerminal},
+		"bare handler failed duplicate":                   {failed("t", "ResourceConflict", "Handler returned status FAILED: Duplicate: name already exists", now), FailureTerminal},
 		"full handler failed transient alreadyexists":     {failed("t", "ResourceConflict", "an error occurred when calling CreateResource operation: Volcengine::VKE::NodePool Handler returned status FAILED: ResourceConflict: Conflict.InvalidState: nodepool alreadyexists is updating.(HandlerErrorCode: ResourceConflict)", now), FailureRetryable},
 		"transient conflict mentioning alreadyexists":     {failed("t", "ResourceConflict", "ResourceConflict: Conflict.InvalidState: nodepool alreadyexists is updating", now), FailureRetryable},
 		"transient conflict with alreadyexists single":    {failed("t", "ResourceConflict", "ResourceConflict: Conflict.InvalidState: alreadyexists", now), FailureRetryable},
 		"transient conflict mentioning failed wrapper":    {failed("t", "ResourceConflict", "ResourceConflict: Conflict.InvalidState: note says Handler returned status FAILED: alreadyexists", now), FailureRetryable},
+		"transient conflict with detail line marker":      {failed("t", "ResourceConflict", "ResourceConflict: Conflict.InvalidState: updating\nrequest_detail=fake (HandlerErrorCode: Duplicate)", now), FailureRetryable},
 		"flow limit":        {failed("t", "AccountFlowLimitExceeded", "", now), FailureRetryable},
 		"internal error":    {failed("t", "InternalError", "", now), FailureRetryable},
 		"access denied":     {failed("t", "AccessDenied", "AccessDenied", now), FailureTerminal},
@@ -679,6 +683,9 @@ func TestIsRetryableTransportError(t *testing.T) {
 	}
 	if !isRetryableTransportError(volcengineerr.New("RequestError", "send request failed", errors.New("read tcp: connection reset by peer"))) {
 		t.Fatal("network reset must be retryable")
+	}
+	if isRetryableCode("ResourceConflict: failed (HandlerErrorCode: Duplicate)") {
+		t.Fatal("isRetryableCode must reject HandlerErrorCode: Duplicate regardless of casing")
 	}
 }
 
@@ -959,6 +966,100 @@ func TestRunFinalNotFoundPreservesPriorFailure(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), "request_detail") || strings.Contains(err.Error(), "internal-last-error-marker") {
 			t.Fatalf("must drop trailing details and internal LastError, got: %q", err.Error())
+		}
+	})
+
+	t.Run("sync HTTP 404 SDK NotFound drops trailing request_detail line and preserves code and request_id", func(t *testing.T) {
+		f := newFakeCC()
+		patch := `[{"op":"replace","path":"/Description","value":"x"}]`
+		stable := UpdateOperationToken(testType, testID, patch)
+		f.submitErrs = []error{
+			volcengineerr.NewRequestFailure(
+				volcengineerr.New("NotFound", "missing required cluster (HandlerErrorCode: NotFound)\nrequest_detail=SECRET_PAYLOAD", nil),
+				404,
+				"req-404-detail",
+			),
+		}
+
+		_, err := Run(context.Background(), f, Operation{
+			Kind:          OperationUpdate,
+			TypeName:      testType,
+			Region:        "cn-beijing",
+			Identifier:    testID,
+			PatchDocument: []any{map[string]any{"op": "replace", "path": "/Description", "value": "x"}},
+			StableToken:   stable,
+			Timing:        fastTiming(),
+		})
+		if !tfresource.NotFound(err) {
+			t.Fatalf("error = %v, want NotFoundError", err)
+		}
+		var opErr *OperationError
+		if !errors.As(err, &opErr) || opErr.ErrorCode != "NotFound" || opErr.RequestID != "req-404-detail" {
+			t.Fatalf("sync 404 NotFound unexpected OperationError: %+v", opErr)
+		}
+		if !strings.Contains(err.Error(), "missing required cluster") || !strings.Contains(err.Error(), "req-404-detail") {
+			t.Fatalf("sync 404 NotFound missing reason or request_id: %q", err.Error())
+		}
+		if strings.Contains(err.Error(), "request_detail") || strings.Contains(err.Error(), "SECRET_PAYLOAD") {
+			t.Fatalf("sync 404 NotFound leaked trailing detail line: %q", err.Error())
+		}
+	})
+
+	t.Run("sync HTTP 404 SDK NotFound without handler marker or message stays clean", func(t *testing.T) {
+		f := newFakeCC()
+		f.submitErrs = []error{
+			volcengineerr.NewRequestFailure(volcengineerr.New("InvalidCluster.NotFound", "", nil), 404, "req-empty-msg"),
+		}
+		state := map[string]any{"ClusterId": "cd-gone", "Name": "pool-a"}
+		_, err := Run(context.Background(), f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-404-empty-msg"),
+			Timing:      fastTiming(),
+		})
+		if !tfresource.NotFound(err) {
+			t.Fatalf("error = %v, want NotFoundError", err)
+		}
+		var opErr *OperationError
+		if !errors.As(err, &opErr) || opErr.ErrorCode != "InvalidCluster.NotFound" || opErr.RequestID != "req-empty-msg" || opErr.StatusMessage != "" {
+			t.Fatalf("empty SDK NotFound message should not fall back to rf.Error(): %+v", opErr)
+		}
+	})
+
+	t.Run("async ProgressEvent NotFound drops trailing request_detail line and preserves code task_id and request_id", func(t *testing.T) {
+		f := newFakeCC()
+		patch := `[{"op":"replace","path":"/Description","value":"x"}]`
+		stable := UpdateOperationToken(testType, testID, patch)
+		f.verdicts = []cloudcontrol.ProgressEvent{
+			event(base.IN_PROGRESS, "task-nf-detail", time.Now()),
+		}
+		f.tasks["task-nf-detail"] = []cloudcontrol.ProgressEvent{
+			failed("task-nf-detail", "NotFound", "missing required cluster (HandlerErrorCode: NotFound)\nrequest_detail=SECRET_ASYNC_PAYLOAD", time.Now()),
+		}
+
+		_, err := Run(context.Background(), f, Operation{
+			Kind:          OperationUpdate,
+			TypeName:      testType,
+			Region:        "cn-beijing",
+			Identifier:    testID,
+			PatchDocument: []any{map[string]any{"op": "replace", "path": "/Description", "value": "x"}},
+			StableToken:   stable,
+			Timing:        fastTiming(),
+		})
+		if !tfresource.NotFound(err) {
+			t.Fatalf("error = %v, want NotFoundError", err)
+		}
+		var opErr *OperationError
+		if !errors.As(err, &opErr) || opErr.ErrorCode != "NotFound" || opErr.TaskID != "task-nf-detail" || opErr.RequestID == "" {
+			t.Fatalf("async NotFound unexpected OperationError: %+v", opErr)
+		}
+		if !strings.Contains(err.Error(), "missing required cluster") || !strings.Contains(err.Error(), "task-nf-detail") {
+			t.Fatalf("async NotFound missing reason or task_id: %q", err.Error())
+		}
+		if strings.Contains(err.Error(), "request_detail") || strings.Contains(err.Error(), "SECRET_ASYNC_PAYLOAD") {
+			t.Fatalf("async NotFound leaked trailing detail line: %q", err.Error())
 		}
 	})
 }

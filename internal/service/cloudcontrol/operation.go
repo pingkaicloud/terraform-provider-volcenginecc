@@ -175,38 +175,56 @@ func attachPriorFailure(current, first *OperationError) {
 	current.Prior = &priorCopy
 }
 
+type sdkErrorInfo struct {
+	requestID        string
+	code             string
+	message          string
+	isRequestFailure bool
+	hasOrig          bool
+}
+
+func extractSDKError(err error) (sdkErrorInfo, bool) {
+	var rf volcengineerr.RequestFailure
+	if errors.As(err, &rf) {
+		return sdkErrorInfo{
+			requestID:        rf.RequestID(),
+			code:             rf.Code(),
+			message:          rf.Message(),
+			isRequestFailure: true,
+			hasOrig:          rf.OrigErr() != nil,
+		}, true
+	}
+	var ve volcengineerr.Error
+	if errors.As(err, &ve) {
+		return sdkErrorInfo{
+			code:    ve.Code(),
+			message: ve.Message(),
+			hasOrig: ve.OrigErr() != nil,
+		}, true
+	}
+	return sdkErrorInfo{}, false
+}
+
+func (op Operation) newError(attempt int, class FailureClass) *OperationError {
+	return &OperationError{
+		Kind:       op.Kind,
+		TypeName:   op.TypeName,
+		Identifier: op.Identifier,
+		Attempts:   attempt,
+		Class:      class,
+	}
+}
+
 func normalizeSubmitError(op Operation, attempt int, firstFailure *OperationError, lastErr, err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return wrapLast(err, wrapWithPriorFailure(lastErr, firstFailure))
 	}
-	var rf volcengineerr.RequestFailure
-	if errors.As(err, &rf) {
-		opErr := &OperationError{
-			Kind:          op.Kind,
-			TypeName:      op.TypeName,
-			Identifier:    op.Identifier,
-			RequestID:     rf.RequestID(),
-			ErrorCode:     rf.Code(),
-			StatusMessage: rf.Message(),
-			Attempts:      attempt,
-			Class:         FailureTerminal,
-			Cause:         err,
-		}
-		attachPriorFailure(opErr, firstFailure)
-		return opErr
-	}
-	var ve volcengineerr.Error
-	if errors.As(err, &ve) && ve.OrigErr() == nil {
-		opErr := &OperationError{
-			Kind:          op.Kind,
-			TypeName:      op.TypeName,
-			Identifier:    op.Identifier,
-			ErrorCode:     ve.Code(),
-			StatusMessage: ve.Message(),
-			Attempts:      attempt,
-			Class:         FailureTerminal,
-			Cause:         err,
-		}
+	if info, ok := extractSDKError(err); ok && (info.isRequestFailure || !info.hasOrig) {
+		opErr := op.newError(attempt, FailureTerminal)
+		opErr.RequestID = info.requestID
+		opErr.ErrorCode = info.code
+		opErr.StatusMessage = info.message
+		opErr.Cause = err
 		attachPriorFailure(opErr, firstFailure)
 		return opErr
 	}
@@ -214,46 +232,47 @@ func normalizeSubmitError(op Operation, attempt int, firstFailure *OperationErro
 }
 
 func wrapNotFoundSubmitError(op Operation, attempt int, firstFailure *OperationError, err error) error {
-	opErr := &OperationError{
-		Kind:       op.Kind,
-		TypeName:   op.TypeName,
-		Identifier: op.Identifier,
-		Attempts:   attempt,
-		Class:      FailureNotFound,
-		Cause:      err,
+	opErr := op.newError(attempt, FailureNotFound)
+	opErr.Cause = err
+
+	info, hasSDK := extractSDKError(err)
+	if hasSDK {
+		opErr.RequestID = info.requestID
+		opErr.ErrorCode = info.code
 	}
 
 	var nf *tfresource.NotFoundError
-	explicitMsg := ""
-	if errors.As(err, &nf) {
-		explicitMsg = extractCompatNotFoundLine(nf.Message)
+	errors.As(err, &nf)
+
+	var rawReason string
+	switch {
+	case nf != nil && displayableNotFoundReason(nf.Message) != "":
+		// Honor an explicit user-facing NotFoundError.Message before falling
+		// back to SDK fields or LastError so internal details never leak.
+		rawReason = nf.Message
+	case hasSDK:
+		rawReason = info.message
+	case nf != nil && nf.LastError != nil:
+		rawReason = nf.LastError.Error()
+	default:
+		rawReason = err.Error()
 	}
 
-	var rf volcengineerr.RequestFailure
-	if errors.As(err, &rf) {
-		opErr.RequestID = rf.RequestID()
-		opErr.ErrorCode = rf.Code()
-		opErr.StatusMessage = rf.Message()
-	} else {
-		var ve volcengineerr.Error
-		if errors.As(err, &ve) {
-			opErr.ErrorCode = ve.Code()
-			opErr.StatusMessage = ve.Message()
-		}
-	}
+	return newNotFoundError(opErr, rawReason, firstFailure)
+}
 
-	if explicitMsg != "" {
-		opErr.StatusMessage = explicitMsg
-		if opErr.ErrorCode == "" {
-			opErr.ErrorCode = "NotFound"
-		}
-	} else if opErr.StatusMessage == "" && opErr.ErrorCode == "" {
-		if msg := compatNotFoundMessage(err); msg != "" {
-			opErr.ErrorCode = "NotFound"
-			opErr.StatusMessage = msg
-		}
+// newNotFoundError finalizes a Cloud Control NotFound OperationError into a
+// tfresource.NotFoundError. Both synchronous submit NotFound errors (HTTP 404,
+// SDK NotFound, compatibility text errors) and asynchronous GetTask FAILED
+// NotFound events share this path so StatusMessage always surfaces only a
+// single displayable reason line while preserving ErrorCode, TaskID,
+// RequestID, and any Prior failure.
+func newNotFoundError(opErr *OperationError, rawReason string, firstFailure *OperationError) *tfresource.NotFoundError {
+	opErr.Class = FailureNotFound
+	opErr.StatusMessage = displayableNotFoundReason(rawReason)
+	if opErr.ErrorCode == "" && opErr.StatusMessage != "" {
+		opErr.ErrorCode = "NotFound"
 	}
-
 	attachPriorFailure(opErr, firstFailure)
 	return &tfresource.NotFoundError{
 		LastError: opErr,
@@ -261,55 +280,38 @@ func wrapNotFoundSubmitError(op Operation, attempt int, firstFailure *OperationE
 	}
 }
 
-// compatNotFoundMessage preserves a single displayable reason line from
-// non-SDK compatibility NotFound errors (such as "missing required cluster
-// (HandlerErrorCode: NotFound)") without pulling in trailing detail lines.
-func compatNotFoundMessage(err error) string {
-	raw := err
-	var nf *tfresource.NotFoundError
-	if errors.As(err, &nf) {
-		if msg := extractCompatNotFoundLine(nf.Message); msg != "" {
-			return msg
-		}
-		if nf.LastError != nil {
-			raw = nf.LastError
-		}
-	}
-	if raw == nil {
+// displayableNotFoundReason extracts a single bounded, user-facing reason line
+// from a NotFound message so trailing detail lines (such as request dumps)
+// never surface in Terraform diagnostics.
+func displayableNotFoundReason(text string) string {
+	if text == "" {
 		return ""
 	}
-	return extractCompatNotFoundLine(raw.Error())
-}
-
-func extractCompatNotFoundLine(text string) string {
-	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	normalized := strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
+	lines := strings.Split(normalized, "\n")
 	for _, line := range lines {
 		if strings.Contains(line, cloudControlNotFoundHandlerErrorCode) {
-			if msg := sanitizeDisplayableNotFoundLine(line); msg != "" {
-				return msg
+			if reason := normalizeNotFoundLine(line); reason != "" {
+				return reason
 			}
 		}
 	}
 	for _, line := range lines {
-		if msg := sanitizeDisplayableNotFoundLine(line); msg != "" {
-			return msg
+		if reason := normalizeNotFoundLine(line); reason != "" {
+			return reason
 		}
 	}
 	return ""
 }
 
-func sanitizeDisplayableNotFoundLine(text string) string {
-	firstLine := strings.TrimSpace(strings.ReplaceAll(text, "\r\n", "\n"))
-	if idx := strings.IndexByte(firstLine, '\n'); idx >= 0 {
-		firstLine = firstLine[:idx]
-	}
-	msg := strings.Join(strings.Fields(strings.TrimSpace(firstLine)), " ")
+func normalizeNotFoundLine(line string) string {
+	msg := strings.Join(strings.Fields(strings.TrimSpace(line)), " ")
 	if msg == "" || msg == "couldn't find resource" {
 		return ""
 	}
-	const maxCompatNotFoundMessageLen = 256
-	if runes := []rune(msg); len(runes) > maxCompatNotFoundMessageLen {
-		msg = string(runes[:maxCompatNotFoundMessageLen]) + "..."
+	const maxNotFoundReasonLen = 512
+	if runes := []rune(msg); len(runes) > maxNotFoundReasonLen {
+		msg = string(runes[:maxNotFoundReasonLen]) + "..."
 	}
 	return msg
 }
@@ -415,24 +417,14 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 		}
 
 		// FAILED verdict, either synchronous or after polling.
-		opErr := &OperationError{
-			Kind:          op.Kind,
-			TypeName:      op.TypeName,
-			Identifier:    op.Identifier,
-			TaskID:        util.ToString(event.TaskID),
-			RequestID:     sub.requestID,
-			ErrorCode:     util.ToString(event.ErrorCode),
-			StatusMessage: util.ToString(event.StatusMessage),
-			EventTime:     event.EventTime,
-			Attempts:      attempt,
-		}
+		opErr := op.newError(attempt, "")
+		opErr.TaskID = util.ToString(event.TaskID)
+		opErr.RequestID = sub.requestID
+		opErr.ErrorCode = util.ToString(event.ErrorCode)
+		opErr.StatusMessage = util.ToString(event.StatusMessage)
+		opErr.EventTime = event.EventTime
 		if isCloudControlNotFoundProgressEvent(&event) {
-			opErr.Class = FailureNotFound
-			attachPriorFailure(opErr, firstFailure)
-			return nil, &tfresource.NotFoundError{
-				LastError: opErr,
-				Message:   opErr.Error(),
-			}
+			return nil, newNotFoundError(opErr, opErr.StatusMessage, firstFailure)
 		}
 		if op.Kind == OperationCreate && util.ToString(event.Identifier) != "" {
 			// A failed create that already produced an identifier may have left a

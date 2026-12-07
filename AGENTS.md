@@ -55,7 +55,7 @@ Cloud Control 对相同 ClientToken 回放原 task，**包括已经 `FAILED` 的
   - 可重试（`InvalidLock`、瞬态 `ResourceConflict`、限流、`InternalError`、`ServiceUnavailable` 等，匹配 `ErrorCode` 和 `StatusMessage`）：换 `AttemptToken`，指数退避后重试，受 `MaxAttempts` 与操作 `Timeout` 约束；
   - 不可重试（权限、参数、配额、`Conflict.Name`、未知码）：立即返回，由调用方（Terraform / Crossplane）决定下一轮。下一轮的稳定 token 会回放这次 FAILED，被判定为回放后再真实提交一次，因此任何错误每个 reconcile 最多打一次真实 API，不会热循环。
 - Create 的 `FAILED` 若带 `Identifier`，不得再提交（可能已留下部分资源），直接返回带 Identifier 的错误。
-- `Volcengine::VKE::NodePool` Create 若命中 `Conflict.Name`（`internal/generic/vke_nodepool_create.go`），执行有界只读 `ListResources`/`GetResource` 查询，将冲突节点池的 `ClusterId|NodePoolId`、`phase`、`conditions` 与 `total_nodes` 附入终态报错；该层严禁自动删除存量节点池（Cloud Control `GetResource` 不返回 VKE `CreateClientToken`，且 `Failed/ClusterNotRunning`、`Failed/ResourceCleanupFailed` 亦属 `Phase=Failed`，无法在纯 Cloud Control 边界内零误删地证明归属与重启后幂等接续）。
+- `Volcengine::VKE::NodePool` Create 若命中永久性命名/存在性冲突（如 `Conflict.Name`、`AlreadyExists`、`Duplicate`，`internal/generic/vke_nodepool_create.go`），执行有界只读 `ListResources`（带 `ClusterId`/`Name` `Filter`）与 `GetResource` 查询，将冲突节点池的 `ClusterId|NodePoolId`、`phase`、`conditions` 与 `total_nodes` 附入终态报错；该层严禁自动删除存量节点池（Cloud Control `GetResource` 不返回 VKE `CreateClientToken`，且 `Failed/ClusterNotRunning`、`Failed/ResourceCleanupFailed` 亦属 `Phase=Failed`，无法在纯 Cloud Control 边界内零误删地证明归属与重启后幂等接续）。
 - 传输层错误（5xx、429、网络）用**同一个** token 重试；请求可能已被接受。
 - 错误信息只含 type、identifier、task_id、request_id、error_code、status_message、event_time、attempts、class；不要拼接请求体。
 
