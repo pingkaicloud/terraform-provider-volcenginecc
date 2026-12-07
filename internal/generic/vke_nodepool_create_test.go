@@ -713,29 +713,46 @@ func TestCloudControlRealSDKNotFoundDiagnosticSanitizesTrailingDetails(t *testin
 	)
 
 	cases := map[string]struct {
-		async   bool
-		code    string
-		message string
+		async        bool
+		code         string
+		message      string
+		expectReason string
 	}{
 		"sync HTTP 404 with HandlerErrorCode marker": {
-			async:   false,
-			code:    "NotFound",
-			message: reason + " (HandlerErrorCode: NotFound)\nrequest_detail=" + privateDetail,
+			async:        false,
+			code:         "NotFound",
+			message:      reason + " (HandlerErrorCode: NotFound)\nrequest_detail=" + privateDetail,
+			expectReason: reason,
 		},
 		"sync HTTP 404 without HandlerErrorCode marker": {
-			async:   false,
-			code:    "InvalidCluster.NotFound",
-			message: reason + "\nrequest_detail=" + privateDetail,
+			async:        false,
+			code:         "InvalidCluster.NotFound",
+			message:      reason + "\nrequest_detail=" + privateDetail,
+			expectReason: reason,
 		},
 		"sync HTTP 404 where request_detail repeats HandlerErrorCode marker": {
-			async:   false,
-			code:    "NotFound",
-			message: reason + "\nrequest_detail=" + privateDetail + " (HandlerErrorCode: NotFound)",
+			async:        false,
+			code:         "NotFound",
+			message:      reason + "\nrequest_detail=" + privateDetail + " (HandlerErrorCode: NotFound)",
+			expectReason: reason,
+		},
+		"sync HTTP 404 placeholder first line omits trailing request_detail": {
+			async:        false,
+			code:         "NotFound",
+			message:      "couldn't find resource\nrequest_detail=" + privateDetail,
+			expectReason: "",
 		},
 		"async GetTask NotFound with HandlerErrorCode marker": {
-			async:   true,
-			code:    "NotFound",
-			message: reason + " (HandlerErrorCode: NotFound)\nrequest_detail=" + privateDetail,
+			async:        true,
+			code:         "NotFound",
+			message:      reason + " (HandlerErrorCode: NotFound)\nrequest_detail=" + privateDetail,
+			expectReason: reason,
+		},
+		"async GetTask NotFound placeholder first line omits trailing request_detail": {
+			async:        true,
+			code:         "NotFound",
+			message:      "couldn't find resource\nrequest_detail=" + privateDetail,
+			expectReason: "",
 		},
 	}
 
@@ -803,10 +820,13 @@ func TestCloudControlRealSDKNotFoundDiagnosticSanitizesTrailingDetails(t *testin
 			}
 
 			diagDetail := ResourceNotFoundAfterWriteDiag(err).Detail()
-			for _, want := range []string{tc.code, "req-notfound-404", reason} {
+			for _, want := range []string{tc.code, "req-notfound-404"} {
 				if !strings.Contains(diagDetail, want) {
 					t.Fatalf("diagnostic %q missing %q", diagDetail, want)
 				}
+			}
+			if tc.expectReason != "" && !strings.Contains(diagDetail, tc.expectReason) {
+				t.Fatalf("diagnostic %q missing %q", diagDetail, tc.expectReason)
 			}
 			if tc.async && !strings.Contains(diagDetail, "task-nf-404") {
 				t.Fatalf("async diagnostic %q missing task_id", diagDetail)

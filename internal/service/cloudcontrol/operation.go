@@ -177,6 +177,7 @@ func attachPriorFailure(current, first *OperationError) {
 }
 
 type sdkErrorInfo struct {
+	statusCode       int
 	requestID        string
 	code             string
 	message          string
@@ -188,6 +189,7 @@ func extractSDKError(err error) (sdkErrorInfo, bool) {
 	var rf volcengineerr.RequestFailure
 	if errors.As(err, &rf) {
 		return sdkErrorInfo{
+			statusCode:       rf.StatusCode(),
 			requestID:        rf.RequestID(),
 			code:             rf.Code(),
 			message:          rf.Message(),
@@ -218,7 +220,7 @@ func (op Operation) newError(attempt int, class FailureClass) *OperationError {
 
 func normalizeSubmitError(op Operation, attempt int, firstFailure *OperationError, lastErr, err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return wrapLast(err, wrapWithPriorFailure(lastErr, firstFailure))
+		return wrapLast(err, lastErr, firstFailure)
 	}
 	if info, ok := extractSDKError(err); ok && (info.isRequestFailure || !info.hasOrig) {
 		opErr := op.newError(attempt, FailureTerminal)
@@ -229,7 +231,7 @@ func normalizeSubmitError(op Operation, attempt int, firstFailure *OperationErro
 		attachPriorFailure(opErr, firstFailure)
 		return opErr
 	}
-	return wrapLast(err, wrapWithPriorFailure(lastErr, firstFailure))
+	return wrapLast(err, lastErr, firstFailure)
 }
 
 func wrapNotFoundSubmitError(op Operation, attempt int, firstFailure *OperationError, err error) error {
@@ -308,7 +310,10 @@ func firstDisplayableLine(text string, skipGenericNotFound bool) string {
 			continue
 		}
 		if skipGenericNotFound && msg == "couldn't find resource" {
-			continue
+			// Do not advance into subsequent lines (which may contain trailing
+			// request_detail lines); omit the reason and let structured fields
+			// (error_code, request_id, task_id) identify the failure.
+			return ""
 		}
 		const maxDisplayableStatusLen = 512
 		if runes := []rune(msg); len(runes) > maxDisplayableStatusLen {
@@ -379,7 +384,7 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 				"error":     err.Error(),
 			})
 			if err := sleep(ctx, backoff); err != nil {
-				return nil, wrapLast(err, wrapWithPriorFailure(lastErr, firstFailure))
+				return nil, wrapLast(err, lastErr, firstFailure)
 			}
 			backoff = nextBackoff(backoff, timing.MaxBackoff)
 			continue
@@ -465,7 +470,7 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 		})
 		token = AttemptToken(op.StableToken)
 		if err := sleep(ctx, backoff); err != nil {
-			return nil, wrapLast(err, lastErr)
+			return nil, wrapLast(err, lastErr, firstFailure)
 		}
 		backoff = nextBackoff(backoff, timing.MaxBackoff)
 	}
@@ -633,9 +638,41 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func wrapLast(ctxErr, last error) error {
-	if last == nil {
-		return ctxErr
+func formatErrorSummary(err error) string {
+	if err == nil {
+		return ""
 	}
-	return fmt.Errorf("%w (last Cloud Control verdict: %v)", ctxErr, last)
+	var opErr *OperationError
+	if errors.As(err, &opErr) {
+		return opErr.Error()
+	}
+	if info, ok := extractSDKError(err); ok {
+		if info.isRequestFailure {
+			return fmt.Sprintf("status_code=%d request_id=%q error_code=%q status_message=%q",
+				info.statusCode, info.requestID, info.code, displayableStatusMessage(info.message))
+		}
+		return fmt.Sprintf("error_code=%q status_message=%q",
+			info.code, displayableStatusMessage(info.message))
+	}
+	return displayableStatusMessage(err.Error())
+}
+
+func wrapLast(err, last error, firstFailure *OperationError) error {
+	if last == nil && firstFailure == nil {
+		return err
+	}
+	var parts []string
+	if last != nil {
+		if summary := formatErrorSummary(last); summary != "" {
+			parts = append(parts, "last Cloud Control verdict: "+summary)
+		}
+	}
+	var opErr *OperationError
+	if firstFailure != nil && (last == nil || !errors.As(last, &opErr)) {
+		parts = append(parts, formatPriorFailure(firstFailure))
+	}
+	if len(parts) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w (%s)", err, strings.Join(parts, "; "))
 }

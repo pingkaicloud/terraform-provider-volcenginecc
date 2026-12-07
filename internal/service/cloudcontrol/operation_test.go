@@ -1111,6 +1111,110 @@ func TestRunFinalNotFoundPreservesPriorFailure(t *testing.T) {
 			t.Fatalf("async NotFound leaked trailing detail line: %q", err.Error())
 		}
 	})
+
+	t.Run("placeholder first line omits reason instead of promoting trailing request_detail", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			async bool
+		}{
+			{name: "sync 404", async: false},
+			{name: "async GetTask", async: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newFakeCC()
+				patch := `[{"op":"replace","path":"/Description","value":"x"}]`
+				stable := UpdateOperationToken(testType, testID, patch)
+				msgWithPlaceholder := "couldn't find resource\nrequest_detail=SECRET_AFTER_PLACEHOLDER"
+				if tc.async {
+					f.verdicts = []cloudcontrol.ProgressEvent{event(base.IN_PROGRESS, "task-placeholder", time.Now())}
+					f.tasks["task-placeholder"] = []cloudcontrol.ProgressEvent{
+						failed("task-placeholder", "NotFound", msgWithPlaceholder, time.Now()),
+					}
+				} else {
+					f.submitErrs = []error{
+						volcengineerr.NewRequestFailure(volcengineerr.New("NotFound", msgWithPlaceholder, nil), 404, "req-placeholder"),
+					}
+				}
+
+				_, err := Run(context.Background(), f, Operation{
+					Kind:          OperationUpdate,
+					TypeName:      testType,
+					Region:        "cn-beijing",
+					Identifier:    testID,
+					PatchDocument: []any{map[string]any{"op": "replace", "path": "/Description", "value": "x"}},
+					StableToken:   stable,
+					Timing:        fastTiming(),
+				})
+				if !tfresource.NotFound(err) {
+					t.Fatalf("error = %v, want NotFoundError", err)
+				}
+				var opErr *OperationError
+				if !errors.As(err, &opErr) || opErr.ErrorCode != "NotFound" || opErr.StatusMessage != "" {
+					t.Fatalf("placeholder must omit reason and keep metadata: %+v", opErr)
+				}
+				if strings.Contains(err.Error(), "request_detail") || strings.Contains(err.Error(), "SECRET_AFTER_PLACEHOLDER") {
+					t.Fatalf("placeholder promoted trailing detail line: %q", err.Error())
+				}
+			})
+		}
+	})
+
+	t.Run("sync Create retryable 409 with NotFound marker in request_detail still retries and succeeds", func(t *testing.T) {
+		f := newFakeCC()
+		f.submitErrs = []error{
+			volcengineerr.NewRequestFailure(
+				volcengineerr.New("ResourceConflict", "Conflict.InvalidState: cluster busy\nrequest_detail=ref (HandlerErrorCode: NotFound)", nil),
+				409,
+				"req-409-retry",
+			),
+			nil,
+		}
+		ok := event(base.SUCCESS, "task-created", time.Now())
+		ok.Identifier = str("cd-1|pd-ok")
+		f.verdicts = []cloudcontrol.ProgressEvent{ok}
+
+		state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+		res, err := Run(context.Background(), f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-409-nf-detail"),
+			Timing:      fastTiming(),
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v, want retry and success", err)
+		}
+		if f.submits != 2 || res.TaskID != "task-created" {
+			t.Fatalf("submits=%d task=%q, want 2 / task-created", f.submits, res.TaskID)
+		}
+	})
+
+	t.Run("cancel after multiline 503 sanitizes last SDK error details and keeps cancel chain", func(t *testing.T) {
+		f := newFakeCC()
+		f.submitErrs = []error{
+			volcengineerr.NewRequestFailure(
+				volcengineerr.New("ServiceUnavailable", "backend temporarily overloaded\nrequest_detail=SECRET_503_PAYLOAD", nil),
+				503,
+				"req-503-multiline",
+			),
+			context.Canceled,
+		}
+
+		_, err := Run(context.Background(), f, deleteOp(fastTiming()))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want wrapped context.Canceled", err)
+		}
+		msg := err.Error()
+		for _, want := range []string{"status_code=503", "req-503-multiline", "ServiceUnavailable", "backend temporarily overloaded"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("error %q missing %q", msg, want)
+			}
+		}
+		if strings.Contains(msg, "request_detail") || strings.Contains(msg, "SECRET_503_PAYLOAD") {
+			t.Fatalf("canceled retry leaked 503 request_detail: %q", msg)
+		}
+	})
 }
 
 func TestRunPreservesPriorFailureOn503ExhaustionAndGetTask403(t *testing.T) {
