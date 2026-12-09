@@ -1648,6 +1648,49 @@ func TestRunPreservesPriorFailureOn503ExhaustionAndGetTask403(t *testing.T) {
 		}
 	})
 
+	t.Run("CliSsoTokenRefreshFailed does not expose OAuthAPIError raw response body", func(t *testing.T) {
+		f := newFakeCC()
+		oauthErr := errors.New(`oauth API error (status=400): {"error":"invalid_grant","raw_secret_body":"SSO_RAW_BODY_SECRET"}`)
+		ssoErr := volcengineerr.New("CliSsoTokenRefreshFailed", "CLI SSO token refresh failed, please run ve sso login again", oauthErr)
+		f.submitErrs = []error{ssoErr}
+
+		state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+		_, err := Run(context.Background(), f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-sso-refresh"),
+			Timing:      fastTiming(),
+		})
+		if !errors.Is(err, oauthErr) {
+			t.Fatalf("must preserve underlying OAuth error via Unwrap: %v", err)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "SSO_RAW_BODY_SECRET") || strings.Contains(msg, "invalid_grant") {
+			t.Fatalf("SSO OAuthAPIError response body leaked into diagnostic: %q", msg)
+		}
+		if !strings.Contains(msg, "CliSsoTokenRefreshFailed") || !strings.Contains(msg, "ve sso login") {
+			t.Fatalf("expected outer SSO code and relogin hint preserved: %q", msg)
+		}
+	})
+
+	t.Run("uncomparable value SDK error request.ErrInvalidParams does not panic", func(t *testing.T) {
+		invalidParams := request.ErrInvalidParams{Context: "CreateResourceInput"}
+		invalidParams.Add(request.NewErrParamRequired("TypeName"))
+		wrapped := volcengineerr.New("RequestError", "send request failed", invalidParams)
+		if got := formatErrorSummary(context.Background(), wrapped); !strings.Contains(got, "RequestError") {
+			t.Fatalf("unexpected summary for ErrInvalidParams: %q", got)
+		}
+		if got := formatErrorSummary(context.Background(), invalidParams); got == "" {
+			t.Fatal("expected non-empty summary for direct ErrInvalidParams")
+		}
+		causes := collectErrorCauses(context.Background(), invalidParams)
+		if len(causes) == 0 {
+			t.Fatal("expected causes collected for ErrInvalidParams")
+		}
+	})
+
 	t.Run("cancellation during submit backoff preserves both context sentinel and *url.Error", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		f := newFakeCC()

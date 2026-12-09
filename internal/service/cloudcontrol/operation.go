@@ -183,7 +183,7 @@ func collectErrorCauses(ctx context.Context, errs ...error) []error {
 		// Pinned volcengine-go-sdk errors do not implement Unwrap(); expose their
 		// nested SDK errors safely (using OrigErrs() on BatchedErrors) so callers
 		// can inspect transport causes such as *url.Error with errors.Is/errors.As.
-		walkSDKErrors(err, func(cur error) bool {
+		walkSDKErrors(err, func(cur error, _ int) bool {
 			add(cur)
 			return true
 		})
@@ -754,7 +754,7 @@ func formatErrorSummary(ctx context.Context, err error) string {
 					msg = ctxErr.Error()
 				}
 			}
-		} else if info.hasOrig {
+		} else if info.code == "RequestError" && info.hasOrig {
 			if causeSummary := formatSDKOrigCauseSummary(err); causeSummary != "" && !strings.Contains(msg, causeSummary) {
 				if msg != "" {
 					msg = displayableStatusMessage(fmt.Sprintf("%s: %s", msg, causeSummary))
@@ -783,8 +783,8 @@ func formatErrorSummary(ctx context.Context, err error) string {
 // as RequestError wrapping *url.Error for DNS, dial, or TLS failures).
 func formatSDKOrigCauseSummary(err error) string {
 	var summary string
-	walkSDKErrors(err, func(cur error) bool {
-		if cur == err {
+	walkSDKErrors(err, func(cur error, depth int) bool {
+		if depth == 0 {
 			return true
 		}
 		var urlErr *url.Error

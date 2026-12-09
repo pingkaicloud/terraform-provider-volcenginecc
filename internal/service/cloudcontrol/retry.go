@@ -401,24 +401,26 @@ func isReplay(eventTime, attemptStart time.Time, skew time.Duration) bool {
 	return eventTime.Before(attemptStart.Add(-skew))
 }
 
-// walkSDKErrors visits err and all nested SDK errors safely.
+// walkSDKErrors visits err and all nested SDK errors safely with depth tracking.
 // Pinned volcengine-go-sdk BatchedErrors.OrigErr() allocates a new wrapper
 // repeatedly when multiple sub-errors exist and the first is a plain Go error;
-// always read OrigErrs() on BatchedErrors to avoid infinite loops.
-func walkSDKErrors(err error, visit func(error) bool) {
+// always read OrigErrs() on BatchedErrors and never compare arbitrary error
+// interfaces with == (some SDK errors such as request.ErrInvalidParams are
+// uncomparable value structs containing slices).
+func walkSDKErrors(err error, visit func(cur error, depth int) bool) {
 	const maxDepth = 16
 	var walk func(cur error, depth int) bool
 	walk = func(cur error, depth int) bool {
 		if cur == nil || depth > maxDepth {
 			return true
 		}
-		if !visit(cur) {
+		if !visit(cur, depth) {
 			return false
 		}
 		var be volcengineerr.BatchedErrors
 		if errors.As(cur, &be) {
 			for _, sub := range be.OrigErrs() {
-				if sub != nil && sub != cur {
+				if sub != nil {
 					if !walk(sub, depth+1) {
 						return false
 					}
@@ -428,7 +430,7 @@ func walkSDKErrors(err error, visit func(error) bool) {
 		}
 		var ve volcengineerr.Error
 		if errors.As(cur, &ve) {
-			if orig := ve.OrigErr(); orig != nil && orig != cur {
+			if orig := ve.OrigErr(); orig != nil {
 				return walk(orig, depth+1)
 			}
 		}
@@ -460,7 +462,7 @@ func contextCause(ctx context.Context, err error) error {
 	}
 	var found error
 	var inCanceled bool
-	walkSDKErrors(err, func(cur error) bool {
+	walkSDKErrors(err, func(cur error, _ int) bool {
 		if inCanceled {
 			if errors.Is(cur, context.Canceled) {
 				found = context.Canceled
