@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/volcengine/volcengine-go-sdk/volcengine/request"
 	"github.com/volcengine/volcengine-go-sdk/volcengine/volcengineerr"
 
 	"github.com/volcengine/terraform-provider-volcenginecc/internal/cloudcontrol"
@@ -400,14 +401,57 @@ func isReplay(eventTime, attemptStart time.Time, skew time.Duration) bool {
 	return eventTime.Before(attemptStart.Add(-skew))
 }
 
+// contextCause extracts context.Canceled or context.DeadlineExceeded when the
+// operation context itself was canceled/expired or the SDK explicitly reported
+// RequestCanceled. It avoids misclassifying transient dial/transport timeouts
+// whose Unwrap matches context.DeadlineExceeded while ctx is still active.
+func contextCause(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		var netErr net.Error
+		if ctx != nil && errors.As(err, &netErr) {
+			return nil
+		}
+		return context.DeadlineExceeded
+	}
+	for cur := err; cur != nil; {
+		var ve volcengineerr.Error
+		if !errors.As(cur, &ve) {
+			break
+		}
+		orig := ve.OrigErr()
+		if ve.Code() == request.CanceledErrorCode && orig != nil {
+			if errors.Is(orig, context.Canceled) {
+				return context.Canceled
+			}
+			if errors.Is(orig, context.DeadlineExceeded) {
+				return context.DeadlineExceeded
+			}
+		}
+		if orig == nil || orig == cur {
+			break
+		}
+		cur = orig
+	}
+	return nil
+}
+
 // isRetryableTransportError classifies SDK-level errors (before Cloud Control
 // produced a ProgressEvent). Only conditions where the request may be retried
 // with the same token qualify.
-func isRetryableTransportError(err error) bool {
+func isRetryableTransportError(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if contextCause(ctx, err) != nil {
 		return false
 	}
 	var rf volcengineerr.RequestFailure

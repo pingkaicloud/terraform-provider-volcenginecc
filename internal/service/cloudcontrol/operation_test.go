@@ -6,6 +6,9 @@ package cloudcontrol
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -663,29 +666,34 @@ func TestAttemptTokenIsUniqueAnd32Chars(t *testing.T) {
 
 func TestIsRetryableTransportError(t *testing.T) {
 	t.Parallel()
-	if !isRetryableTransportError(volcengineerr.NewRequestFailure(volcengineerr.New("X", "", nil), 502, "r")) {
+	ctx := context.Background()
+	if !isRetryableTransportError(ctx, volcengineerr.NewRequestFailure(volcengineerr.New("X", "", nil), 502, "r")) {
 		t.Fatal("5xx must be retryable")
 	}
-	if !isRetryableTransportError(volcengineerr.NewRequestFailure(volcengineerr.New("X", "", nil), 429, "r")) {
+	if !isRetryableTransportError(ctx, volcengineerr.NewRequestFailure(volcengineerr.New("X", "", nil), 429, "r")) {
 		t.Fatal("429 must be retryable")
 	}
-	if isRetryableTransportError(volcengineerr.NewRequestFailure(volcengineerr.New("AccessDenied", "", nil), 403, "r")) {
+	if isRetryableTransportError(ctx, volcengineerr.NewRequestFailure(volcengineerr.New("AccessDenied", "", nil), 403, "r")) {
 		t.Fatal("403 AccessDenied must not be retryable")
 	}
-	if isRetryableTransportError(volcengineerr.NewRequestFailure(volcengineerr.New("ResourceConflict", "Conflict.Name: exists", nil), 409, "r")) {
+	if isRetryableTransportError(ctx, volcengineerr.NewRequestFailure(volcengineerr.New("ResourceConflict", "Conflict.Name: exists", nil), 409, "r")) {
 		t.Fatal("409 Conflict.Name must not be retryable")
 	}
-	if isRetryableTransportError(volcengineerr.NewRequestFailure(volcengineerr.New("ResourceConflict", "Duplicate: name already in use", nil), 409, "r")) {
+	if isRetryableTransportError(ctx, volcengineerr.NewRequestFailure(volcengineerr.New("ResourceConflict", "Duplicate: name already in use", nil), 409, "r")) {
 		t.Fatal("409 ResourceConflict with Duplicate: message must not be retryable")
 	}
-	if !isRetryableTransportError(volcengineerr.NewRequestFailure(volcengineerr.New("ResourceConflict", "Conflict.InvalidState: resource alreadyexists is updating", nil), 409, "r")) {
+	if !isRetryableTransportError(ctx, volcengineerr.NewRequestFailure(volcengineerr.New("ResourceConflict", "Conflict.InvalidState: resource alreadyexists is updating", nil), 409, "r")) {
 		t.Fatal("409 transient conflict mentioning resource name alreadyexists must remain retryable")
 	}
-	if isRetryableTransportError(context.Canceled) {
+	if isRetryableTransportError(ctx, context.Canceled) {
 		t.Fatal("cancellation must not be retried")
 	}
-	if !isRetryableTransportError(volcengineerr.New("RequestError", "send request failed", errors.New("read tcp: connection reset by peer"))) {
+	if !isRetryableTransportError(ctx, volcengineerr.New("RequestError", "send request failed", errors.New("read tcp: connection reset by peer"))) {
 		t.Fatal("network reset must be retryable")
+	}
+	dialTimeout := volcengineerr.New("RequestError", "send request failed", &net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded})
+	if !isRetryableTransportError(ctx, dialTimeout) {
+		t.Fatal("transient dial timeout wrapped in RequestError while operation ctx is active must remain retryable")
 	}
 	if isRetryableCode("ResourceConflict: failed (HandlerErrorCode: Duplicate)") {
 		t.Fatal("isRetryableCode must reject HandlerErrorCode: Duplicate regardless of casing")
@@ -1278,6 +1286,367 @@ func TestRunPreservesPriorFailureOn503ExhaustionAndGetTask403(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "prior_failure:") || !strings.Contains(err.Error(), "QuotaExceeded") || !strings.Contains(err.Error(), "task-quota") {
 			t.Fatalf("GetTask 403 lost prior failure context: %q", err.Error())
+		}
+	})
+
+	t.Run("GetTask STS credential refresh failure redacts response body and preserves task ID and Prior", func(t *testing.T) {
+		f := newFakeCC()
+		stable := CreateOperationToken("Volcengine::VKE::NodePool", "uid-gettask-sts")
+		old := time.Now().Add(-10 * time.Minute)
+		f.byToken[stable] = failed("task-quota", "QuotaExceeded", "QuotaExceeded: group-max-number reached", old)
+		f.verdicts = []cloudcontrol.ProgressEvent{
+			event(base.IN_PROGRESS, "task-sts-poll", time.Now()),
+		}
+		stsErr := errors.New(`STS service returned non-OK status: 403, body: {"ResponseMetadata":{"Error":{"Code":"InvalidToken"}},"Sensitive":"STS_SECRET_BODY"}`)
+		f.getErrs = []error{stsErr}
+
+		state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+		_, err := Run(context.Background(), f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: stable,
+			Timing:      fastTiming(),
+		})
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if !errors.Is(err, stsErr) {
+			t.Fatalf("must preserve original STS error via Unwrap: %v", err)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "STS_SECRET_BODY") || strings.Contains(msg, ", body:") {
+			t.Fatalf("STS response body leaked into diagnostic: %q", msg)
+		}
+		if !strings.Contains(msg, "task-sts-poll") || !strings.Contains(msg, "STS service returned non-OK status: 403") || !strings.Contains(msg, "prior_failure:") || !strings.Contains(msg, "task-quota") {
+			t.Fatalf("missing task ID, status, or prior failure in diagnostic: %q", msg)
+		}
+	})
+
+	t.Run("AssumeRole STS failure redacts http code body on both submit and GetTask", func(t *testing.T) {
+		assumeErr := errors.New(`assume target role: api AssumeRole http code 403 body {"ResponseMetadata":{"Error":{"Code":"InvalidAccessKey"}},"Secret":"ASSUME_ROLE_SECRET"}`)
+		for _, phase := range []string{"submit", "poll"} {
+			t.Run(phase, func(t *testing.T) {
+				f := newFakeCC()
+				if phase == "submit" {
+					f.submitErrs = []error{assumeErr}
+				} else {
+					f.verdicts = []cloudcontrol.ProgressEvent{event(base.IN_PROGRESS, "task-assume", time.Now())}
+					f.getErrs = []error{assumeErr}
+				}
+				state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+				_, err := Run(context.Background(), f, Operation{
+					Kind:        OperationCreate,
+					TypeName:    "Volcengine::VKE::NodePool",
+					Region:      "cn-beijing",
+					TargetState: &state,
+					StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-assume-"+phase),
+					Timing:      fastTiming(),
+				})
+				if !errors.Is(err, assumeErr) {
+					t.Fatalf("must preserve original AssumeRole error via Unwrap: %v", err)
+				}
+				msg := err.Error()
+				if strings.Contains(msg, "ASSUME_ROLE_SECRET") || strings.Contains(msg, " body ") {
+					t.Fatalf("AssumeRole response body leaked into diagnostic: %q", msg)
+				}
+				if !strings.Contains(msg, "api AssumeRole http code 403") {
+					t.Fatalf("missing AssumeRole status prefix in diagnostic: %q", msg)
+				}
+			})
+		}
+	})
+
+	t.Run("retryable OIDC STS submit error exhaustion without prior failure redacts body", func(t *testing.T) {
+		f := newFakeCC()
+		oidcTimeoutErr := errors.New(`STS service returned non-OK status: 504, body: {"Error":{"Code":"RequestTimeout"},"Secret":"OIDC_TIMEOUT_SECRET"}`)
+		f.submitErrs = []error{oidcTimeoutErr, oidcTimeoutErr, oidcTimeoutErr, oidcTimeoutErr}
+
+		state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+		_, err := Run(context.Background(), f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-oidc-exhaust"),
+			Timing:      fastTiming(),
+		})
+		if !errors.Is(err, oidcTimeoutErr) {
+			t.Fatalf("must preserve original OIDC error via Unwrap: %v", err)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "OIDC_TIMEOUT_SECRET") || strings.Contains(msg, ", body:") {
+			t.Fatalf("retry-exhausted OIDC error leaked raw body: %q", msg)
+		}
+		if !strings.Contains(msg, "STS service returned non-OK status: 504") {
+			t.Fatalf("missing STS status summary: %q", msg)
+		}
+	})
+
+	t.Run("transient dial timeout wrapped in RequestError retries while operation ctx is active", func(t *testing.T) {
+		f := newFakeCC()
+		dialErr := volcengineerr.New("RequestError", "send request failed", &net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded})
+		f.submitErrs = []error{dialErr, nil}
+		f.verdicts = []cloudcontrol.ProgressEvent{event(base.SUCCESS, "task-ok", time.Now())}
+
+		state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+		res, err := Run(context.Background(), f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-dial-retry"),
+			Timing:      fastTiming(),
+		})
+		if err != nil {
+			t.Fatalf("expected retry after dial timeout to succeed, got %v", err)
+		}
+		if res.TaskID != "task-ok" || f.submits != 2 {
+			t.Fatalf("expected 2 submits and task-ok, got submits=%d res=%+v", f.submits, res)
+		}
+	})
+
+	t.Run("AssumeRole transport url.Error strips query parameters and preserves url.Error", func(t *testing.T) {
+		f := newFakeCC()
+		urlErr := &url.Error{
+			Op:  "Get",
+			URL: "https://sts.volcengineapi.com/?Action=AssumeRole&Policy=SECRET_SESSION_POLICY&RoleTrn=trn:iam::123:role/target",
+			Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")},
+		}
+		wrapped := fmt.Errorf("assume target role: %w", urlErr)
+		f.submitErrs = []error{wrapped, wrapped, wrapped, wrapped}
+
+		state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+		_, err := Run(context.Background(), f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-url-redact"),
+			Timing:      fastTiming(),
+		})
+		var gotURL *url.Error
+		if !errors.As(err, &gotURL) || gotURL != urlErr {
+			t.Fatalf("must preserve original *url.Error via Unwrap: %v", err)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "SECRET_SESSION_POLICY") || strings.Contains(msg, "RoleTrn=") {
+			t.Fatalf("*url.Error query leaked into diagnostic: %q", msg)
+		}
+		if !strings.Contains(msg, "https://sts.volcengineapi.com/") || !strings.Contains(msg, "connection refused") {
+			t.Fatalf("missing sanitized URL/cause in diagnostic: %q", msg)
+		}
+	})
+
+	t.Run("canceled operation context during plain OIDC STS 403 preserves context.Canceled and STS error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		f := newFakeCC()
+		stsErr := errors.New(`STS service returned non-OK status: 403, body: {"Secret":"OIDC_CANCELED_SECRET"}`)
+		f.submitErrs = []error{stsErr}
+
+		state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+		_, err := Run(ctx, f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-oidc-canceled"),
+			Timing:      fastTiming(),
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on canceled ctx during OIDC refresh, got %v", err)
+		}
+		if !errors.Is(err, stsErr) {
+			t.Fatalf("expected original STS error preserved via Unwrap, got %v", err)
+		}
+		if strings.Contains(err.Error(), "OIDC_CANCELED_SECRET") || strings.Contains(err.Error(), ", body:") {
+			t.Fatalf("STS response body leaked on canceled ctx: %q", err.Error())
+		}
+	})
+
+	t.Run("flattened OIDC transport error strips URL userinfo with comma and query", func(t *testing.T) {
+		f := newFakeCC()
+		flatErr := errors.New(`failed to request STS service: Post "https://user:TOP,SECRET_PASS@sts.example.com:badport/?Policy=SECRET_POLICY": invalid port`)
+		f.submitErrs = []error{flatErr}
+
+		state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+		_, err := Run(context.Background(), f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-flat-url"),
+			Timing:      fastTiming(),
+		})
+		if !errors.Is(err, flatErr) {
+			t.Fatalf("must preserve original error via Unwrap: %v", err)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "TOP,SECRET_PASS") || strings.Contains(msg, "SECRET_PASS") || strings.Contains(msg, "SECRET_POLICY") {
+			t.Fatalf("flattened URL userinfo/query leaked: %q", msg)
+		}
+		if !strings.Contains(msg, "https://sts.example.com:badport/") {
+			t.Fatalf("expected sanitized host preserved: %q", msg)
+		}
+	})
+
+	t.Run("cancellation during submit backoff after SDK RequestError preserves *url.Error via OrigErr", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		f := newFakeCC()
+		urlErr := &url.Error{
+			Op:  "Post",
+			URL: "https://cloudcontrol.volcengineapi.com/?Action=CreateResource&Token=SECRET_TOKEN",
+			Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")},
+		}
+		sdkReqErr := volcengineerr.New("RequestError", "send request failed", urlErr)
+		f.submitErrs = []error{sdkReqErr}
+		timing := fastTiming()
+		timing.InitialBackoff = 5 * time.Second
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			cancel()
+		}()
+
+		state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+		_, err := Run(ctx, f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-backoff-sdk-url"),
+			Timing:      timing,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		var gotURL *url.Error
+		if !errors.As(err, &gotURL) || gotURL != urlErr {
+			t.Fatalf("expected *url.Error inside SDK RequestError.OrigErr() preserved via Unwrap: %v", err)
+		}
+		if strings.Contains(err.Error(), "SECRET_TOKEN") {
+			t.Fatalf("query leaked during backoff cancel: %q", err.Error())
+		}
+	})
+
+	t.Run("cancellation during backoff after replayed Conflict.Name does not classify as terminal conflict", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		f := newFakeCC()
+		stable := CreateOperationToken("Volcengine::VKE::NodePool", "uid-replay-cancel")
+		old := time.Now().Add(-10 * time.Minute)
+		f.byToken[stable] = failed("task-old-conflict", "ResourceConflict", "Conflict.Name: pool already exists", old)
+		timing := fastTiming()
+		timing.InitialBackoff = 5 * time.Second
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			cancel()
+		}()
+
+		state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+		_, err := Run(ctx, f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: stable,
+			Timing:      timing,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if IsTerminalConflictError(err) {
+			t.Fatalf("canceled wait after replayed Conflict.Name must not classify as terminal conflict: %v", err)
+		}
+		if !strings.Contains(err.Error(), "task-old-conflict") {
+			t.Fatalf("expected replayed verdict preserved in diagnostic summary: %q", err.Error())
+		}
+	})
+
+	t.Run("cancellation during submit backoff preserves both context sentinel and *url.Error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		f := newFakeCC()
+		urlErr := &url.Error{
+			Op:  "Get",
+			URL: "https://sts.volcengineapi.com/?Policy=SECRET_BACKOFF_POLICY",
+			Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")},
+		}
+		f.submitErrs = []error{urlErr}
+		timing := fastTiming()
+		timing.InitialBackoff = 5 * time.Second
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			cancel()
+		}()
+
+		state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+		_, err := Run(ctx, f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-backoff-url"),
+			Timing:      timing,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		var gotURL *url.Error
+		if !errors.As(err, &gotURL) || gotURL != urlErr {
+			t.Fatalf("expected *url.Error preserved alongside context.Canceled: %v", err)
+		}
+		if strings.Contains(err.Error(), "SECRET_BACKOFF_POLICY") {
+			t.Fatalf("query leaked during backoff cancel: %q", err.Error())
+		}
+	})
+
+	t.Run("in-flight SDK RequestCanceled preserves context.Canceled and DeadlineExceeded", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			target error
+			code   string
+			phase  string
+		}{
+			{name: "submit canceled", target: context.Canceled, code: request.CanceledErrorCode, phase: "submit"},
+			{name: "submit deadline exceeded", target: context.DeadlineExceeded, code: request.CanceledErrorCode, phase: "submit"},
+			{name: "poll canceled", target: context.Canceled, code: request.CanceledErrorCode, phase: "poll"},
+			{name: "poll deadline exceeded", target: context.DeadlineExceeded, code: request.CanceledErrorCode, phase: "poll"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newFakeCC()
+				sdkErr := volcengineerr.New(tc.code, "request context canceled", tc.target)
+				if isRetryableTransportError(context.Background(), sdkErr) {
+					t.Fatalf("isRetryableTransportError(%v) = true, want false", sdkErr)
+				}
+				if tc.phase == "submit" {
+					f.submitErrs = []error{sdkErr}
+				} else {
+					f.verdicts = []cloudcontrol.ProgressEvent{event(base.IN_PROGRESS, "task-ctx", time.Now())}
+					f.getErrs = []error{sdkErr}
+				}
+				state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+				_, err := Run(context.Background(), f, Operation{
+					Kind:        OperationCreate,
+					TypeName:    "Volcengine::VKE::NodePool",
+					Region:      "cn-beijing",
+					TargetState: &state,
+					StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-ctx-"+tc.name),
+					Timing:      fastTiming(),
+				})
+				if !errors.Is(err, tc.target) {
+					t.Fatalf("errors.Is(err, %v) = false; err=%v", tc.target, err)
+				}
+				if !strings.Contains(err.Error(), tc.target.Error()) {
+					t.Fatalf("display summary must include %q to distinguish deadline vs cancel: %q", tc.target.Error(), err.Error())
+				}
+				var ve volcengineerr.Error
+				if !errors.As(err, &ve) || ve.Code() != tc.code {
+					t.Fatalf("must preserve SDK error via Unwrap: err=%v ve=%v", err, ve)
+				}
+				if f.submits != 1 {
+					t.Fatalf("context cancellation must not retry submit: submits=%d", f.submits)
+				}
+			})
 		}
 	})
 }
