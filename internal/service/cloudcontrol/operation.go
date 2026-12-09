@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -151,15 +152,92 @@ func formatPriorFailure(prior *OperationError) string {
 		prior.TaskID, prior.RequestID, prior.ErrorCode, displayableStatusMessage(prior.StatusMessage), priorTime, prior.Class)
 }
 
-func wrapWithPriorFailure(err error, first *OperationError) error {
-	if err == nil || first == nil {
-		return err
+type summarizedError struct {
+	summary string
+	causes  []error
+}
+
+func (e *summarizedError) Error() string {
+	return e.summary
+}
+
+func (e *summarizedError) Unwrap() []error {
+	return e.causes
+}
+
+func collectErrorCauses(ctx context.Context, errs ...error) []error {
+	causes := make([]error, 0, len(errs)+2)
+	add := func(err error) {
+		if err == nil {
+			return
+		}
+		for _, existing := range causes {
+			if errors.Is(existing, err) {
+				return
+			}
+		}
+		causes = append(causes, err)
+	}
+	for _, err := range errs {
+		add(err)
+		// Pinned volcengine-go-sdk errors do not implement Unwrap(); expose their
+		// nested SDK errors safely (using OrigErrs() on BatchedErrors) so callers
+		// can inspect transport causes such as *url.Error with errors.Is/errors.As.
+		walkSDKErrors(err, func(cur error, _ int) bool {
+			add(cur)
+			return true
+		})
+	}
+	for _, err := range errs {
+		if ctxErr := contextCause(ctx, err); ctxErr != nil {
+			add(ctxErr)
+		}
+	}
+	return causes
+}
+
+func newSummarizedError(ctx context.Context, prefix string, cause error) error {
+	if cause == nil {
+		return nil
+	}
+	summary := formatErrorSummary(ctx, cause)
+	switch {
+	case prefix != "" && summary != "":
+		summary = prefix + ": " + summary
+	case prefix != "":
+		summary = prefix
+	}
+	return &summarizedError{
+		summary: summary,
+		causes:  collectErrorCauses(ctx, cause),
+	}
+}
+
+// finalizeNonOperationError ensures every non-OperationError returned by Run
+// displays only sanitized metadata/summary (never raw STS or request bodies),
+// appends any prior failure, and preserves both cause and context sentinels
+// through Unwrap().
+func finalizeNonOperationError(ctx context.Context, err error, first *OperationError) error {
+	if err == nil {
+		return nil
 	}
 	var opErr *OperationError
 	if errors.As(err, &opErr) {
 		return err
 	}
-	return fmt.Errorf("%w (%s)", err, formatPriorFailure(first))
+	summary := formatErrorSummary(ctx, err)
+	if first != nil {
+		prior := formatPriorFailure(first)
+		if summary != "" {
+			summary = fmt.Sprintf("%s (%s)", summary, prior)
+		} else {
+			summary = prior
+		}
+	}
+	return &summarizedError{
+		summary: summary,
+		causes:  collectErrorCauses(ctx, err),
+	}
 }
 
 func attachPriorFailure(current, first *OperationError) {
@@ -218,9 +296,9 @@ func (op Operation) newError(attempt int, class FailureClass) *OperationError {
 	}
 }
 
-func normalizeSubmitError(op Operation, attempt int, firstFailure *OperationError, lastErr, err error) error {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return wrapLast(err, lastErr, firstFailure)
+func normalizeSubmitError(ctx context.Context, op Operation, attempt int, firstFailure *OperationError, lastErr, err error) error {
+	if contextCause(ctx, err) != nil {
+		return wrapLast(ctx, newSummarizedError(ctx, "", err), lastErr, firstFailure)
 	}
 	if info, ok := extractSDKError(err); ok && (info.isRequestFailure || !info.hasOrig) {
 		opErr := op.newError(attempt, FailureTerminal)
@@ -231,7 +309,7 @@ func normalizeSubmitError(op Operation, attempt int, firstFailure *OperationErro
 		attachPriorFailure(opErr, firstFailure)
 		return opErr
 	}
-	return wrapLast(err, lastErr, firstFailure)
+	return wrapLast(ctx, newSummarizedError(ctx, "", err), lastErr, firstFailure)
 }
 
 func wrapNotFoundSubmitError(op Operation, attempt int, firstFailure *OperationError, err error) error {
@@ -315,6 +393,12 @@ func firstDisplayableLine(text string, skipGenericNotFound bool) string {
 			// (error_code, request_id, task_id) identify the failure.
 			return ""
 		}
+		// Redact sensitive bodies and URL credentials on the full line BEFORE
+		// applying the rune length cap so truncation can never split a URL before '@'.
+		msg = redactSensitiveErrorText(msg)
+		if msg == "" {
+			return ""
+		}
 		const maxDisplayableStatusLen = 512
 		if runes := []rune(msg); len(runes) > maxDisplayableStatusLen {
 			msg = string(runes[:maxDisplayableStatusLen]) + "..."
@@ -367,8 +451,8 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 			if tfresource.NotFound(err) {
 				return nil, wrapNotFoundSubmitError(op, attempt, firstFailure, err)
 			}
-			if !isRetryableTransportError(err) {
-				return nil, normalizeSubmitError(op, attempt, firstFailure, lastErr, err)
+			if !isRetryableTransportError(ctx, err) {
+				return nil, normalizeSubmitError(ctx, op, attempt, firstFailure, lastErr, err)
 			}
 			// The request may or may not have been accepted; keep the same token so
 			// a resubmission is idempotent against the server.
@@ -381,10 +465,10 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 				"type":      op.TypeName,
 				"id":        op.Identifier,
 				"attempt":   attempt,
-				"error":     err.Error(),
+				"error":     formatErrorSummary(ctx, err),
 			})
 			if err := sleep(ctx, backoff); err != nil {
-				return nil, wrapLast(err, lastErr, firstFailure)
+				return nil, wrapLast(ctx, err, lastErr, firstFailure)
 			}
 			backoff = nextBackoff(backoff, timing.MaxBackoff)
 			continue
@@ -408,11 +492,11 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 			return &Result{Event: &event, TaskID: taskID, Attempts: attempt}, nil
 		case base.IN_PROGRESS, base.PENDING:
 			if taskID == "" {
-				return nil, wrapWithPriorFailure(fmt.Errorf("Cloud Control %s returned %s without a task ID (request_id=%q)", op.Kind, status, sub.requestID), firstFailure)
+				return nil, finalizeNonOperationError(ctx, fmt.Errorf("Cloud Control %s returned %s without a task ID (request_id=%q)", op.Kind, status, sub.requestID), firstFailure)
 			}
 			polled, err := awaitTask(ctx, api, taskID, timing)
 			if err != nil {
-				return nil, wrapWithPriorFailure(err, firstFailure)
+				return nil, finalizeNonOperationError(ctx, err, firstFailure)
 			}
 			if util.ToString(polled.OperationStatus) == base.SUCCESS {
 				return &Result{Event: polled, TaskID: taskID, Attempts: attempt}, nil
@@ -421,7 +505,7 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 		case base.FAILED:
 			// handled below
 		default:
-			return nil, wrapWithPriorFailure(fmt.Errorf("Cloud Control %s returned an unexpected status: status=%q request_id=%q task_id=%q", op.Kind, status, sub.requestID, taskID), firstFailure)
+			return nil, finalizeNonOperationError(ctx, fmt.Errorf("Cloud Control %s returned an unexpected status: status=%q request_id=%q task_id=%q", op.Kind, status, sub.requestID, taskID), firstFailure)
 		}
 
 		// FAILED verdict, either synchronous or after polling.
@@ -470,7 +554,7 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 		})
 		token = AttemptToken(op.StableToken)
 		if err := sleep(ctx, backoff); err != nil {
-			return nil, wrapLast(err, lastErr, firstFailure)
+			return nil, wrapLast(ctx, err, lastErr, firstFailure)
 		}
 		backoff = nextBackoff(backoff, timing.MaxBackoff)
 	}
@@ -478,7 +562,7 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 	if lastErr == nil {
 		lastErr = fmt.Errorf("Cloud Control %s exhausted %d attempts", op.Kind, timing.MaxAttempts)
 	}
-	return nil, wrapWithPriorFailure(lastErr, firstFailure)
+	return nil, finalizeNonOperationError(ctx, lastErr, firstFailure)
 }
 
 func (op Operation) validate() error {
@@ -593,18 +677,21 @@ func awaitTask(ctx context.Context, api API, taskID string, timing Timing) (*clo
 		return nil, err
 	}
 	failures := 0
+	var lastPollErr error
 	for {
 		out, err := api.GetTaskWithContext(ctx, &cloudcontrol.GetTaskInput{TaskID: util.StringPtr(taskID)})
 		if err != nil {
-			if !isRetryableTransportError(err) {
-				return nil, fmt.Errorf("invoke get task %q: %w", taskID, err)
+			if !isRetryableTransportError(ctx, err) {
+				return nil, newSummarizedError(ctx, fmt.Sprintf("invoke get task %q", taskID), err)
 			}
+			lastPollErr = err
 			failures++
 			if failures >= timing.MaxTaskPollFailures {
-				return nil, fmt.Errorf("invoke get task %q failed %d times: %w", taskID, failures, err)
+				return nil, newSummarizedError(ctx, fmt.Sprintf("invoke get task %q failed %d times", taskID, failures), err)
 			}
 		} else {
 			failures = 0
+			lastPollErr = nil
 			if out == nil || out.OperationStatus == nil {
 				return nil, fmt.Errorf("get task %q returned an empty operation status", taskID)
 			}
@@ -619,7 +706,10 @@ func awaitTask(ctx context.Context, api API, taskID string, timing Timing) (*clo
 			}
 		}
 		if err := sleep(ctx, timing.PollInterval); err != nil {
-			return nil, err
+			if lastPollErr != nil {
+				return nil, wrapLast(ctx, err, newSummarizedError(ctx, fmt.Sprintf("invoke get task %q", taskID), lastPollErr), nil)
+			}
+			return nil, newSummarizedError(ctx, fmt.Sprintf("await get task %q", taskID), err)
 		}
 	}
 }
@@ -638,7 +728,7 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func formatErrorSummary(err error) string {
+func formatErrorSummary(ctx context.Context, err error) string {
 	if err == nil {
 		return ""
 	}
@@ -646,33 +736,200 @@ func formatErrorSummary(err error) string {
 	if errors.As(err, &opErr) {
 		return opErr.Error()
 	}
+	var se *summarizedError
+	if errors.As(err, &se) {
+		return se.summary
+	}
 	if info, ok := extractSDKError(err); ok {
 		if info.isRequestFailure {
 			return fmt.Sprintf("status_code=%d request_id=%q error_code=%q status_message=%q",
 				info.statusCode, info.requestID, info.code, displayableStatusMessage(info.message))
 		}
-		return fmt.Sprintf("error_code=%q status_message=%q",
-			info.code, displayableStatusMessage(info.message))
+		msg := displayableStatusMessage(info.message)
+		if info.code == request.CanceledErrorCode {
+			if ctxErr := contextCause(ctx, err); ctxErr != nil && !strings.Contains(msg, ctxErr.Error()) {
+				if msg != "" {
+					msg = fmt.Sprintf("%s: %s", msg, ctxErr.Error())
+				} else {
+					msg = ctxErr.Error()
+				}
+			}
+		} else if info.code == "RequestError" && info.hasOrig {
+			if causeSummary := formatSDKOrigCauseSummary(err); causeSummary != "" && !strings.Contains(msg, causeSummary) {
+				if msg != "" {
+					msg = displayableStatusMessage(fmt.Sprintf("%s: %s", msg, causeSummary))
+				} else {
+					msg = causeSummary
+				}
+			}
+		}
+		return fmt.Sprintf("error_code=%q status_message=%q", info.code, msg)
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return formatURLErrorSummary(urlErr)
+	}
+	if ctxErr := contextCause(ctx, err); ctxErr != nil {
+		if base := displayableStatusMessage(err.Error()); base != "" && base != ctxErr.Error() {
+			return fmt.Sprintf("%s (%s)", ctxErr.Error(), base)
+		}
+		return ctxErr.Error()
 	}
 	return displayableStatusMessage(err.Error())
 }
 
-func wrapLast(err, last error, firstFailure *OperationError) error {
+// formatSDKOrigCauseSummary extracts a sanitized summary of the first concrete
+// transport/underlying cause nested inside a non-RequestFailure SDK error (such
+// as RequestError wrapping *url.Error for DNS, dial, or TLS failures).
+func formatSDKOrigCauseSummary(err error) string {
+	var summary string
+	walkSDKErrors(err, func(cur error, depth int) bool {
+		if depth == 0 {
+			return true
+		}
+		var urlErr *url.Error
+		if errors.As(cur, &urlErr) {
+			summary = formatURLErrorSummary(urlErr)
+			return false
+		}
+		var ve volcengineerr.Error
+		if errors.As(cur, &ve) {
+			return true
+		}
+		summary = displayableStatusMessage(cur.Error())
+		return summary == ""
+	})
+	return summary
+}
+
+func formatURLErrorSummary(urlErr *url.Error) string {
+	safeURL := stripURLSensitiveParts(urlErr.URL)
+	inner := ""
+	if urlErr.Err != nil {
+		inner = displayableStatusMessage(urlErr.Err.Error())
+	}
+	if inner != "" {
+		return displayableStatusMessage(fmt.Sprintf("%s %q: %s", urlErr.Op, safeURL, inner))
+	}
+	return displayableStatusMessage(fmt.Sprintf("%s %q", urlErr.Op, safeURL))
+}
+
+func stripURLSensitiveParts(raw string) string {
+	if parsed, err := url.Parse(raw); err == nil && parsed.Scheme != "" {
+		parsed.User = nil
+		parsed.RawQuery = ""
+		parsed.Fragment = ""
+		return parsed.String()
+	}
+	out := raw
+	if qIdx := strings.IndexByte(out, '?'); qIdx >= 0 {
+		out = out[:qIdx]
+	}
+	if schemeIdx := strings.Index(out, "://"); schemeIdx >= 0 {
+		rest := out[schemeIdx+3:]
+		slashIdx := strings.IndexByte(rest, '/')
+		authority := rest
+		if slashIdx >= 0 {
+			authority = rest[:slashIdx]
+		}
+		if atIdx := strings.LastIndexByte(authority, '@'); atIdx >= 0 {
+			out = out[:schemeIdx+3] + rest[atIdx+1:]
+		}
+	}
+	return out
+}
+
+// redactSensitiveErrorText strips trailing raw HTTP response bodies appended
+// by SDK credential helpers (both volcengine-go-sdk OIDC "..., body: ..." and
+// volc-sdk-golang AssumeRole "api ... http code <N> body ...") and redacts
+// embedded URL userinfo/query strings when an SDK flattens a URL error with %v.
+func redactSensitiveErrorText(msg string) string {
+	cut := -1
+	if idx := indexFoldASCII(msg, ", body:"); idx >= 0 {
+		cut = idx
+	}
+	if httpIdx := indexFoldASCII(msg, "http code "); httpIdx >= 0 {
+		if bodyOffset := indexFoldASCII(msg[httpIdx:], " body "); bodyOffset >= 0 {
+			idx := httpIdx + bodyOffset
+			if cut < 0 || idx < cut {
+				cut = idx
+			}
+		}
+	}
+	if cut >= 0 {
+		msg = strings.TrimSpace(msg[:cut])
+	}
+	return redactEmbeddedURLs(msg)
+}
+
+func redactEmbeddedURLs(msg string) string {
+	for _, scheme := range []string{"https://", "http://"} {
+		for offset := 0; offset < len(msg); {
+			rel := indexFoldASCII(msg[offset:], scheme)
+			if rel < 0 {
+				break
+			}
+			start := offset + rel
+			var end int
+			if start > 0 && msg[start-1] == '"' {
+				// Go url.Error / url.Parse quote the full URL with double quotes.
+				if closeRel := strings.IndexByte(msg[start:], '"'); closeRel >= 0 {
+					end = start + closeRel
+				} else {
+					end = len(msg)
+				}
+			} else {
+				end = start
+				for end < len(msg) && msg[end] != ' ' && msg[end] != '\t' && msg[end] != '"' && msg[end] != '\'' && msg[end] != ')' {
+					end++
+				}
+				for end > start && (msg[end-1] == ',' || msg[end-1] == '.' || msg[end-1] == ';') {
+					end--
+				}
+			}
+			redacted := stripURLSensitiveParts(msg[start:end])
+			msg = msg[:start] + redacted + msg[end:]
+			offset = start + len(redacted)
+		}
+	}
+	return msg
+}
+
+func wrapLast(ctx context.Context, err, last error, firstFailure *OperationError) error {
 	if last == nil && firstFailure == nil {
 		return err
 	}
 	var parts []string
 	if last != nil {
-		if summary := formatErrorSummary(last); summary != "" {
+		if summary := formatErrorSummary(ctx, last); summary != "" {
 			parts = append(parts, "last Cloud Control verdict: "+summary)
 		}
 	}
 	var opErr *OperationError
-	if firstFailure != nil && (last == nil || !errors.As(last, &opErr)) {
+	lastIsOpErr := last != nil && errors.As(last, &opErr)
+	if firstFailure != nil && !lastIsOpErr {
 		parts = append(parts, formatPriorFailure(firstFailure))
 	}
 	if len(parts) == 0 {
 		return err
 	}
-	return fmt.Errorf("%w (%s)", err, strings.Join(parts, "; "))
+	summary := formatErrorSummary(ctx, err)
+	if summary != "" {
+		summary = fmt.Sprintf("%s (%s)", summary, strings.Join(parts, "; "))
+	} else {
+		summary = strings.Join(parts, "; ")
+	}
+	// Do not expose a historical/replayed OperationError from last via Unwrap(),
+	// otherwise callers (e.g., IsTerminalConflictError) mistake a canceled wait
+	// for a fresh terminal Cloud Control verdict.
+	var causes []error
+	if lastIsOpErr {
+		causes = collectErrorCauses(ctx, err)
+	} else {
+		causes = collectErrorCauses(ctx, err, last)
+	}
+	return &summarizedError{
+		summary: summary,
+		causes:  causes,
+	}
 }
