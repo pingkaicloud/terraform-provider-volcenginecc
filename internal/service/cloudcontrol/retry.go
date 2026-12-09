@@ -401,6 +401,42 @@ func isReplay(eventTime, attemptStart time.Time, skew time.Duration) bool {
 	return eventTime.Before(attemptStart.Add(-skew))
 }
 
+// walkSDKErrors visits err and all nested SDK errors safely.
+// Pinned volcengine-go-sdk BatchedErrors.OrigErr() allocates a new wrapper
+// repeatedly when multiple sub-errors exist and the first is a plain Go error;
+// always read OrigErrs() on BatchedErrors to avoid infinite loops.
+func walkSDKErrors(err error, visit func(error) bool) {
+	const maxDepth = 16
+	var walk func(cur error, depth int) bool
+	walk = func(cur error, depth int) bool {
+		if cur == nil || depth > maxDepth {
+			return true
+		}
+		if !visit(cur) {
+			return false
+		}
+		var be volcengineerr.BatchedErrors
+		if errors.As(cur, &be) {
+			for _, sub := range be.OrigErrs() {
+				if sub != nil && sub != cur {
+					if !walk(sub, depth+1) {
+						return false
+					}
+				}
+			}
+			return true
+		}
+		var ve volcengineerr.Error
+		if errors.As(cur, &ve) {
+			if orig := ve.OrigErr(); orig != nil && orig != cur {
+				return walk(orig, depth+1)
+			}
+		}
+		return true
+	}
+	walk(err, 0)
+}
+
 // contextCause extracts context.Canceled or context.DeadlineExceeded when the
 // operation context itself was canceled/expired or the SDK explicitly reported
 // RequestCanceled. It avoids misclassifying transient dial/transport timeouts
@@ -422,26 +458,26 @@ func contextCause(ctx context.Context, err error) error {
 		}
 		return context.DeadlineExceeded
 	}
-	for cur := err; cur != nil; {
+	var found error
+	var inCanceled bool
+	walkSDKErrors(err, func(cur error) bool {
+		if inCanceled {
+			if errors.Is(cur, context.Canceled) {
+				found = context.Canceled
+				return false
+			}
+			if errors.Is(cur, context.DeadlineExceeded) {
+				found = context.DeadlineExceeded
+				return false
+			}
+		}
 		var ve volcengineerr.Error
-		if !errors.As(cur, &ve) {
-			break
+		if errors.As(cur, &ve) && ve.Code() == request.CanceledErrorCode {
+			inCanceled = true
 		}
-		orig := ve.OrigErr()
-		if ve.Code() == request.CanceledErrorCode && orig != nil {
-			if errors.Is(orig, context.Canceled) {
-				return context.Canceled
-			}
-			if errors.Is(orig, context.DeadlineExceeded) {
-				return context.DeadlineExceeded
-			}
-		}
-		if orig == nil || orig == cur {
-			break
-		}
-		cur = orig
-	}
-	return nil
+		return true
+	})
+	return found
 }
 
 // isRetryableTransportError classifies SDK-level errors (before Cloud Control

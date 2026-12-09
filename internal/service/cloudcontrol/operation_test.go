@@ -1563,6 +1563,91 @@ func TestRunPreservesPriorFailureOn503ExhaustionAndGetTask403(t *testing.T) {
 		}
 	})
 
+	t.Run("BatchedErrors with plain Go sub-errors terminates cleanly without infinite loop", func(t *testing.T) {
+		plainA := errors.New("plain error A")
+		plainB := errors.New("plain error B")
+		batch := volcengineerr.NewBatchError("BatchedErrors", "multiple errors", []error{plainA, plainB})
+		if got := contextCause(context.Background(), batch); got != nil {
+			t.Fatalf("contextCause(batch) = %v, want nil", got)
+		}
+		causes := collectErrorCauses(context.Background(), batch)
+		if len(causes) == 0 {
+			t.Fatal("expected causes collected from batch")
+		}
+		batchCanceled := volcengineerr.NewBatchError(request.CanceledErrorCode, "canceled batch", []error{plainA, context.Canceled})
+		if got := contextCause(context.Background(), batchCanceled); !errors.Is(got, context.Canceled) {
+			t.Fatalf("contextCause(batchCanceled) = %v, want context.Canceled", got)
+		}
+	})
+
+	t.Run("RequestFailure Message containing signed URL is redacted", func(t *testing.T) {
+		f := newFakeCC()
+		f.verdicts = []cloudcontrol.ProgressEvent{event(base.IN_PROGRESS, "task-rf-url", time.Now())}
+		f.getErrs = []error{
+			volcengineerr.NewRequestFailure(
+				volcengineerr.New("AccessDenied", `signature mismatch for "https://user:RF_PASS@open.volcengineapi.com/?Action=GetTask&X-Security-Token=RF_SECRET_TOKEN"`, nil),
+				403,
+				"req-rf-url",
+			),
+		}
+		state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+		_, err := Run(context.Background(), f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-rf-url"),
+			Timing:      fastTiming(),
+		})
+		msg := err.Error()
+		if strings.Contains(msg, "RF_PASS") || strings.Contains(msg, "RF_SECRET_TOKEN") {
+			t.Fatalf("RequestFailure.Message leaked signed URL credentials: %q", msg)
+		}
+		if !strings.Contains(msg, "https://open.volcengineapi.com/") || !strings.Contains(msg, "req-rf-url") {
+			t.Fatalf("expected sanitized URL and request ID preserved: %q", msg)
+		}
+	})
+
+	t.Run("long URL password exceeding 512 runes is redacted before truncation", func(t *testing.T) {
+		longPass := "LONG_SECRET_" + strings.Repeat("x", 600)
+		raw := fmt.Sprintf(`failed to request STS service: Post "https://user:%s@sts.example.com/?Policy=LONG_POLICY": dial tcp`, longPass)
+		sanitized := displayableStatusMessage(raw)
+		if strings.Contains(sanitized, "LONG_SECRET_") || strings.Contains(sanitized, "LONG_POLICY") {
+			t.Fatalf("long URL password leaked before redaction: %q", sanitized)
+		}
+		if !strings.Contains(sanitized, "https://sts.example.com/") {
+			t.Fatalf("expected sanitized host after redaction: %q", sanitized)
+		}
+	})
+
+	t.Run("RequestError summary preserves sanitized transport cause for DNS/dial/TLS", func(t *testing.T) {
+		f := newFakeCC()
+		urlErr := &url.Error{
+			Op:  "Post",
+			URL: "https://cloudcontrol.volcengineapi.com/?Action=CreateResource&Token=DNS_SECRET",
+			Err: &net.DNSError{Err: "no such host", Name: "cloudcontrol.volcengineapi.com"},
+		}
+		sdkErr := volcengineerr.New("RequestError", "send request failed", urlErr)
+		f.submitErrs = []error{sdkErr, sdkErr, sdkErr, sdkErr}
+
+		state := map[string]any{"ClusterId": "cd-1", "Name": "pool-a"}
+		_, err := Run(context.Background(), f, Operation{
+			Kind:        OperationCreate,
+			TypeName:    "Volcengine::VKE::NodePool",
+			Region:      "cn-beijing",
+			TargetState: &state,
+			StableToken: CreateOperationToken("Volcengine::VKE::NodePool", "uid-req-dns"),
+			Timing:      fastTiming(),
+		})
+		msg := err.Error()
+		if strings.Contains(msg, "DNS_SECRET") {
+			t.Fatalf("RequestError summary leaked query token: %q", msg)
+		}
+		if !strings.Contains(msg, "no such host") || !strings.Contains(msg, "https://cloudcontrol.volcengineapi.com/") {
+			t.Fatalf("RequestError summary must preserve sanitized DNS cause: %q", msg)
+		}
+	})
+
 	t.Run("cancellation during submit backoff preserves both context sentinel and *url.Error", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		f := newFakeCC()

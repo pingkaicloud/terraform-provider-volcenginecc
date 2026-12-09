@@ -181,19 +181,12 @@ func collectErrorCauses(ctx context.Context, errs ...error) []error {
 	for _, err := range errs {
 		add(err)
 		// Pinned volcengine-go-sdk errors do not implement Unwrap(); expose their
-		// OrigErr chain (e.g., *url.Error) so callers can use errors.Is/errors.As.
-		for cur := err; cur != nil; {
-			var ve volcengineerr.Error
-			if !errors.As(cur, &ve) {
-				break
-			}
-			orig := ve.OrigErr()
-			if orig == nil || orig == cur {
-				break
-			}
-			add(orig)
-			cur = orig
-		}
+		// nested SDK errors safely (using OrigErrs() on BatchedErrors) so callers
+		// can inspect transport causes such as *url.Error with errors.Is/errors.As.
+		walkSDKErrors(err, func(cur error) bool {
+			add(cur)
+			return true
+		})
 	}
 	for _, err := range errs {
 		if ctxErr := contextCause(ctx, err); ctxErr != nil {
@@ -398,6 +391,12 @@ func firstDisplayableLine(text string, skipGenericNotFound bool) string {
 			// Do not advance into subsequent lines (which may contain trailing
 			// request_detail lines); omit the reason and let structured fields
 			// (error_code, request_id, task_id) identify the failure.
+			return ""
+		}
+		// Redact sensitive bodies and URL credentials on the full line BEFORE
+		// applying the rune length cap so truncation can never split a URL before '@'.
+		msg = redactSensitiveErrorText(msg)
+		if msg == "" {
 			return ""
 		}
 		const maxDisplayableStatusLen = 512
@@ -755,6 +754,14 @@ func formatErrorSummary(ctx context.Context, err error) string {
 					msg = ctxErr.Error()
 				}
 			}
+		} else if info.hasOrig {
+			if causeSummary := formatSDKOrigCauseSummary(err); causeSummary != "" && !strings.Contains(msg, causeSummary) {
+				if msg != "" {
+					msg = displayableStatusMessage(fmt.Sprintf("%s: %s", msg, causeSummary))
+				} else {
+					msg = causeSummary
+				}
+			}
 		}
 		return fmt.Sprintf("error_code=%q status_message=%q", info.code, msg)
 	}
@@ -763,19 +770,43 @@ func formatErrorSummary(ctx context.Context, err error) string {
 		return formatURLErrorSummary(urlErr)
 	}
 	if ctxErr := contextCause(ctx, err); ctxErr != nil {
-		if base := redactSensitiveErrorText(displayableStatusMessage(err.Error())); base != "" && base != ctxErr.Error() {
+		if base := displayableStatusMessage(err.Error()); base != "" && base != ctxErr.Error() {
 			return fmt.Sprintf("%s (%s)", ctxErr.Error(), base)
 		}
 		return ctxErr.Error()
 	}
-	return redactSensitiveErrorText(displayableStatusMessage(err.Error()))
+	return displayableStatusMessage(err.Error())
+}
+
+// formatSDKOrigCauseSummary extracts a sanitized summary of the first concrete
+// transport/underlying cause nested inside a non-RequestFailure SDK error (such
+// as RequestError wrapping *url.Error for DNS, dial, or TLS failures).
+func formatSDKOrigCauseSummary(err error) string {
+	var summary string
+	walkSDKErrors(err, func(cur error) bool {
+		if cur == err {
+			return true
+		}
+		var urlErr *url.Error
+		if errors.As(cur, &urlErr) {
+			summary = formatURLErrorSummary(urlErr)
+			return false
+		}
+		var ve volcengineerr.Error
+		if errors.As(cur, &ve) {
+			return true
+		}
+		summary = displayableStatusMessage(cur.Error())
+		return summary == ""
+	})
+	return summary
 }
 
 func formatURLErrorSummary(urlErr *url.Error) string {
 	safeURL := stripURLSensitiveParts(urlErr.URL)
 	inner := ""
 	if urlErr.Err != nil {
-		inner = redactSensitiveErrorText(displayableStatusMessage(urlErr.Err.Error()))
+		inner = displayableStatusMessage(urlErr.Err.Error())
 	}
 	if inner != "" {
 		return displayableStatusMessage(fmt.Sprintf("%s %q: %s", urlErr.Op, safeURL, inner))
