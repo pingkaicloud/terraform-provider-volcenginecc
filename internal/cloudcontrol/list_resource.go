@@ -38,6 +38,7 @@ type (
 		RegionID   *string
 		MaxResults int
 		NextToken  *string
+		Filter     *map[string]any `json:"Filter,omitempty"`
 	}
 
 	ListResourceOutput struct {

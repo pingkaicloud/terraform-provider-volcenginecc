@@ -38,6 +38,17 @@ func TestWrapCloudControlNotFound(t *testing.T) {
 			err:      errors.New("handler failed (HandlerErrorCode: NotFound)"),
 			expected: true,
 		},
+		"standalone handler marker line": {
+			err:      errors.New("resource does not exist\n(HandlerErrorCode: NotFound)"),
+			expected: true,
+		},
+		"handler marker embedded in trailing detail line is ignored": {
+			err: volcengineerr.NewRequestFailure(
+				volcengineerr.New("ResourceConflict", "Conflict.InvalidState: updating\nrequest_detail=foo (HandlerErrorCode: NotFound)", nil),
+				http.StatusConflict,
+				"req-409",
+			),
+		},
 		"service-specific NotFound code": {
 			err:      volcengineerr.New("InvalidNatGateway.NotFound", "resource does not exist", nil),
 			expected: true,
@@ -74,6 +85,8 @@ func TestIsCloudControlNotFoundProgressEvent(t *testing.T) {
 	serviceCode := "InvalidNatGateway.NotFound"
 	partialServiceCode := "InvalidNatGateway.NotFoundExtra"
 	exactMarker := "handler failed (HandlerErrorCode: NotFound)"
+	standaloneMarker := "resource does not exist\n(HandlerErrorCode: NotFound)"
+	detailLineMarker := "Conflict.InvalidState: updating\nrequest_detail=foo (HandlerErrorCode: NotFound)"
 	partialMarker := "handler failed (HandlerErrorCode: NotFoundExtra)"
 
 	tests := map[string]struct {
@@ -95,6 +108,13 @@ func TestIsCloudControlNotFoundProgressEvent(t *testing.T) {
 		"exact status marker": {
 			event:    &ccsdk.ProgressEvent{StatusMessage: &exactMarker},
 			expected: true,
+		},
+		"standalone status marker line": {
+			event:    &ccsdk.ProgressEvent{StatusMessage: &standaloneMarker},
+			expected: true,
+		},
+		"status marker embedded in trailing detail line is ignored": {
+			event: &ccsdk.ProgressEvent{StatusMessage: &detailLineMarker},
 		},
 		"partial status marker is not enough": {
 			event: &ccsdk.ProgressEvent{StatusMessage: &partialMarker},

@@ -50,10 +50,12 @@ Cloud Control 对相同 ClientToken 回放原 task，**包括已经 `FAILED` 的
 - `IN_PROGRESS` / `PENDING` 只轮询 `GetTask`，不再提交。
 - `FAILED` 分类（`retry.go`）：
   - NotFound：Delete 视为成功，Create/Update 返回 `tfresource.NotFoundError`；
-  - 回放（`EventTime` 早于本次尝试开始，超出 `ReplaySkew`）：不论错误码，换 `AttemptToken` 再提交一次，拿到本次真实结论；
-  - 可重试（`InvalidLock`、`ResourceConflict`、限流、`InternalError`、`ServiceUnavailable` 等，匹配 `ErrorCode` 和 `StatusMessage`）：换 `AttemptToken`，指数退避后重试，受 `MaxAttempts` 与操作 `Timeout` 约束；
-  - 不可重试（权限、参数、配额、未知码）：立即返回，由调用方（Terraform / Crossplane）决定下一轮。下一轮的稳定 token 会回放这次 FAILED，被判定为回放后再真实提交一次，因此任何错误每个 reconcile 最多打一次真实 API，不会热循环。
+  - 永久性命名/存在性冲突（`Conflict.Name`、`AlreadyExists`、`Duplicate` 等，即便外层 `ErrorCode` 为 `ResourceConflict` 或同步 HTTP 409 SDK 错误）：归为不可重试终态（`FailureTerminal`），并统一规整为携带 `Cause`（支持 `Unwrap`）和 `Prior` 的 `*OperationError`，不再用新 token 盲目重试；
+  - 回放（`EventTime` 早于本次尝试开始，超出 `ReplaySkew`）：不论错误码，换 `AttemptToken` 再提交一次，拿到本次真实结论；若后续尝试以不同错误码/消息失败（如配额失败后撞上 `Conflict.Name`），`OperationError.Prior` 会保留首次观测到的失败摘要，避免真实根因被覆盖；
+  - 可重试（`InvalidLock`、瞬态 `ResourceConflict`、限流、`InternalError`、`ServiceUnavailable` 等，匹配 `ErrorCode` 和 `StatusMessage`）：换 `AttemptToken`，指数退避后重试，受 `MaxAttempts` 与操作 `Timeout` 约束；
+  - 不可重试（权限、参数、配额、`Conflict.Name`、未知码）：立即返回，由调用方（Terraform / Crossplane）决定下一轮。下一轮的稳定 token 会回放这次 FAILED，被判定为回放后再真实提交一次，因此任何错误每个 reconcile 最多打一次真实 API，不会热循环。
 - Create 的 `FAILED` 若带 `Identifier`，不得再提交（可能已留下部分资源），直接返回带 Identifier 的错误。
+- `Volcengine::VKE::NodePool` Create 若命中永久性命名/存在性冲突（如 `Conflict.Name`、`AlreadyExists`、`Duplicate`，`internal/generic/vke_nodepool_create.go`），执行有界只读 `ListResources`（带 `ClusterId`/`Name` `Filter`）与 `GetResource` 查询，将冲突节点池的 `ClusterId|NodePoolId`、`phase`、`conditions` 与 `total_nodes` 附入终态报错；该层严禁自动删除存量节点池（Cloud Control `GetResource` 不返回 VKE `CreateClientToken`，且 `Failed/ClusterNotRunning`、`Failed/ResourceCleanupFailed` 亦属 `Phase=Failed`，无法在纯 Cloud Control 边界内零误删地证明归属与重启后幂等接续）。
 - 传输层错误（5xx、429、网络）用**同一个** token 重试；请求可能已被接受。
 - 错误信息只含 type、identifier、task_id、request_id、error_code、status_message、event_time、attempts、class；不要拼接请求体。
 

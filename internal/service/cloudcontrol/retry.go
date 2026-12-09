@@ -34,6 +34,243 @@ const (
 	FailureTerminal FailureClass = "terminal"
 )
 
+// isTerminalConflictCode reports whether a single extracted Cloud Control /
+// service error code identifies a permanent naming or existence conflict.
+// Matching only structured error codes (rather than raw substrings across free
+// text) avoids both missing bare "Duplicate: ..." codes and false-triggering on
+// resource names like "alreadyexists" inside transient conflict messages.
+func isTerminalConflictCode(code string) bool {
+	lower := strings.ToLower(strings.TrimSpace(code))
+	if lower == "" {
+		return false
+	}
+	if isNameConflictCode(lower) {
+		return true
+	}
+	if lower == "alreadyexists" || lower == "alreadyexist" || lower == "duplicate" {
+		return true
+	}
+	for _, seg := range strings.Split(lower, ".") {
+		if seg == "" {
+			continue
+		}
+		if seg == "duplicate" ||
+			strings.HasSuffix(seg, "alreadyexists") ||
+			strings.HasSuffix(seg, "alreadyexist") {
+			return true
+		}
+	}
+	return false
+}
+
+func isNameConflictCode(code string) bool {
+	lower := strings.ToLower(strings.TrimSpace(code))
+	return lower == "conflict.name" || strings.HasSuffix(lower, ".conflict.name")
+}
+
+// extractErrorCodes pulls structured error code tokens from a Cloud Control
+// ErrorCode or StatusMessage without scanning free-text descriptions.
+//
+// Supported Cloud Control formats:
+//   - bare code or colon-delimited code chain:
+//     "Conflict.Name", "ResourceConflict: Conflict.Name: description..."
+//   - documented handler failure wrapper (optionally preceded by outer codes):
+//     "an error occurred when calling CreateResource operation: Volcengine::VKE::NodePool Handler returned status FAILED: ResourceConflict: Conflict.Name: ..."
+//     "Volcengine::VKE::NodePool Handler returned status FAILED: Conflict.Name: ..."
+//     "Handler returned status FAILED: Duplicate: ..."
+//   - compatibility marker on the header line or on its own standalone line:
+//     "... (HandlerErrorCode: Duplicate)"
+//     "description\n(HandlerErrorCode: Duplicate)"
+func extractErrorCodes(text string) []string {
+	s := strings.TrimSpace(text)
+	if s == "" {
+		return nil
+	}
+
+	normalized := strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+	lines := strings.Split(normalized, "\n")
+
+	header, handlerCode := splitHandlerErrorCode(strings.TrimSpace(lines[0]))
+	var codes []string
+	if handlerCode != "" {
+		codes = append(codes, handlerCode)
+	}
+
+	leading, rem := parseLeadingErrorCodes(header)
+	codes = append(codes, leading...)
+
+	if inner, ok := unwrapCloudControlStatusPrefix(rem); ok {
+		innerCodes, _ := parseLeadingErrorCodes(inner)
+		codes = append(codes, innerCodes...)
+	}
+
+	for _, line := range lines[1:] {
+		if code := parseStandaloneHandlerErrorCode(line); code != "" {
+			codes = append(codes, code)
+		}
+	}
+	return codes
+}
+
+func parseLeadingErrorCodes(s string) ([]string, string) {
+	rem := strings.TrimSpace(s)
+	var codes []string
+	for {
+		idx := strings.IndexByte(rem, ':')
+		if idx < 0 {
+			break
+		}
+		// Double colons belong to Cloud Control resource type names such as
+		// "Volcengine::VKE::NodePool", never error-code separators.
+		if idx+1 < len(rem) && rem[idx+1] == ':' {
+			break
+		}
+		candidate := strings.TrimSpace(rem[:idx])
+		if !isErrorCodeToken(candidate) {
+			break
+		}
+		codes = append(codes, candidate)
+		rem = strings.TrimSpace(rem[idx+1:])
+	}
+	// Accept a bare code ("Duplicate") or second code in "OuterCode: InnerCode"
+	// when no trailing description follows. Do not accept a single trailing
+	// word after two or more codes (e.g. "ResourceConflict: Conflict.State: updating").
+	trimmedRem := strings.TrimRight(rem, ".")
+	if len(codes) <= 1 && isErrorCodeToken(trimmedRem) {
+		codes = append(codes, trimmedRem)
+		rem = ""
+	}
+	return codes, rem
+}
+
+// unwrapCloudControlStatusPrefix advances past Volcengine Cloud Control's
+// documented failure wrapper prefix when it appears at the start of s
+// (e.g. "an error occurred when calling CreateResource operation:
+// Volcengine::VKE::NodePool Handler returned status FAILED: ..." or
+// "Volcengine::VKE::NodePool Handler returned status FAILED: ...").
+func unwrapCloudControlStatusPrefix(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	for _, marker := range []string{
+		"handler returned status failed:",
+		"status failed:",
+	} {
+		idx := indexFoldASCII(s, marker)
+		if idx < 0 {
+			continue
+		}
+		if isCloudControlStatusWrapperPrefix(strings.TrimSpace(s[:idx])) {
+			return strings.TrimSpace(s[idx+len(marker):]), true
+		}
+	}
+	return "", false
+}
+
+func isCloudControlStatusWrapperPrefix(prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	if hasPrefixFoldASCII(prefix, "an error occurred when calling ") {
+		return true
+	}
+	return !strings.ContainsAny(prefix, " \t") && strings.Contains(prefix, "::")
+}
+
+func splitHandlerErrorCode(text string) (string, string) {
+	const prefix = "(handlererrorcode:"
+	idx := indexFoldASCII(text, prefix)
+	if idx < 0 {
+		return text, ""
+	}
+	before := strings.TrimSpace(text[:idx])
+	rest := text[idx+len(prefix):]
+	end := strings.IndexByte(rest, ')')
+	if end < 0 {
+		return before, ""
+	}
+	candidate := strings.TrimSpace(rest[:end])
+	if !isErrorCodeToken(candidate) {
+		return before, ""
+	}
+	return before, candidate
+}
+
+func parseStandaloneHandlerErrorCode(line string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(line), ".")
+	const prefix = "(handlererrorcode:"
+	if !hasPrefixFoldASCII(trimmed, prefix) || !strings.HasSuffix(trimmed, ")") {
+		return ""
+	}
+	candidate := strings.TrimSpace(trimmed[len(prefix) : len(trimmed)-1])
+	if !isErrorCodeToken(candidate) {
+		return ""
+	}
+	return candidate
+}
+
+// indexFoldASCII returns the byte offset of the first ASCII case-insensitive
+// match of asciiNeedle inside s, or -1 if absent. Matching directly on s's
+// bytes avoids UTF-8 offset shifts when non-ASCII runes change byte length
+// under strings.ToLower (e.g. 'ẞ' -> 'ß', 'İ' -> "i\u0307").
+func indexFoldASCII(s, asciiNeedle string) int {
+	n := len(asciiNeedle)
+	if n == 0 {
+		return 0
+	}
+	if n > len(s) {
+		return -1
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		if equalFoldASCII(s[i:i+n], asciiNeedle) {
+			return i
+		}
+	}
+	return -1
+}
+
+func hasPrefixFoldASCII(s, asciiPrefix string) bool {
+	return len(s) >= len(asciiPrefix) && equalFoldASCII(s[:len(asciiPrefix)], asciiPrefix)
+}
+
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+func isErrorCodeToken(s string) bool {
+	if s == "" || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+			continue
+		}
+		if !isLetter && !isDigit && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 // retryableMarkers are matched case-insensitively against the ErrorCode and
 // the handler code embedded in StatusMessage. Cloud Control frequently returns
 // a generic ErrorCode ("InvalidRequest") and puts the service code only in
@@ -70,6 +307,9 @@ func classifyFailure(event *cloudcontrol.ProgressEvent) FailureClass {
 	if isCloudControlNotFoundProgressEvent(event) {
 		return FailureNotFound
 	}
+	if isTerminalConflictEvent(event) {
+		return FailureTerminal
+	}
 	if event.ErrorCode != nil && isRetryableCode(*event.ErrorCode) {
 		return FailureRetryable
 	}
@@ -79,11 +319,69 @@ func classifyFailure(event *cloudcontrol.ProgressEvent) FailureClass {
 	return FailureTerminal
 }
 
-func isRetryableCode(text string) bool {
-	lower := strings.ToLower(text)
-	if lower == "" {
+func hasErrorCode(text string, match func(string) bool) bool {
+	for _, code := range extractErrorCodes(text) {
+		if match(code) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchErrorCodes(err error, match func(string) bool) bool {
+	if err == nil {
 		return false
 	}
+	var opErr *OperationError
+	if errors.As(err, &opErr) {
+		return hasErrorCode(opErr.ErrorCode, match) || hasErrorCode(opErr.StatusMessage, match)
+	}
+	var ve volcengineerr.Error
+	if errors.As(err, &ve) {
+		return hasErrorCode(ve.Code(), match) || hasErrorCode(ve.Message(), match)
+	}
+	return false
+}
+
+func isTerminalConflictEvent(event *cloudcontrol.ProgressEvent) bool {
+	if event == nil {
+		return false
+	}
+	if event.ErrorCode != nil && isTerminalConflictText(*event.ErrorCode) {
+		return true
+	}
+	if event.StatusMessage != nil && isTerminalConflictText(*event.StatusMessage) {
+		return true
+	}
+	return false
+}
+
+func isTerminalConflictText(text string) bool {
+	return hasErrorCode(text, isTerminalConflictCode)
+}
+
+// IsTerminalConflictError reports whether the outermost Cloud Control
+// OperationError (or raw SDK error) failed due to a permanent naming or
+// existence conflict (Conflict.Name, AlreadyExists, Duplicate).
+func IsTerminalConflictError(err error) bool {
+	return matchErrorCodes(err, isTerminalConflictCode)
+}
+
+// IsNameConflictError reports whether the outermost Cloud Control
+// OperationError (or raw SDK error) failed due to a permanent naming collision
+// (Conflict.Name).
+func IsNameConflictError(err error) bool {
+	return matchErrorCodes(err, isNameConflictCode)
+}
+
+func isRetryableCode(text string) bool {
+	if strings.TrimSpace(text) == "" {
+		return false
+	}
+	if isTerminalConflictText(text) {
+		return false
+	}
+	lower := strings.ToLower(text)
 	for _, marker := range retryableMarkers {
 		if strings.Contains(lower, marker) {
 			return true
@@ -120,10 +418,16 @@ func isRetryableTransportError(err error) bool {
 		if rf.StatusCode() == 429 {
 			return true
 		}
+		if isTerminalConflictText(rf.Code()) || isTerminalConflictText(rf.Message()) {
+			return false
+		}
 		return isRetryableCode(rf.Code())
 	}
 	var ve volcengineerr.Error
 	if errors.As(err, &ve) {
+		if isTerminalConflictText(ve.Code()) || isTerminalConflictText(ve.Message()) {
+			return false
+		}
 		if isRetryableCode(ve.Code()) {
 			return true
 		}

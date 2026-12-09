@@ -7,10 +7,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 	"github.com/volcengine/volcengine-go-sdk/volcengine/request"
+	"github.com/volcengine/volcengine-go-sdk/volcengine/volcengineerr"
 
 	"github.com/volcengine/terraform-provider-volcenginecc/internal/base"
 	"github.com/volcengine/terraform-provider-volcenginecc/internal/cloudcontrol"
@@ -109,6 +111,22 @@ type OperationError struct {
 	EventTime     time.Time
 	Attempts      int
 	Class         FailureClass
+	// Prior records the first FAILED verdict seen during the same Run call
+	// (such as a replayed quota error on the stable token) when a later attempt
+	// fails with a different error code or message (such as Conflict.Name).
+	Prior *OperationError
+	// Cause preserves the underlying SDK error when a non-retryable submission
+	// error (such as a synchronous HTTP 409 ResourceConflict) is normalized
+	// into an OperationError. It is exposed via Unwrap() and intentionally
+	// omitted from Error() so raw request payloads are never surfaced.
+	Cause error
+}
+
+func (e *OperationError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
 }
 
 func (e *OperationError) Error() string {
@@ -116,8 +134,194 @@ func (e *OperationError) Error() string {
 	if !e.EventTime.IsZero() {
 		eventTime = e.EventTime.Format(time.RFC3339)
 	}
-	return fmt.Sprintf("Cloud Control %s failed: type=%q identifier=%q task_id=%q request_id=%q error_code=%q status_message=%q event_time=%s attempts=%d class=%s",
-		e.Kind, e.TypeName, e.Identifier, e.TaskID, e.RequestID, e.ErrorCode, e.StatusMessage, eventTime, e.Attempts, e.Class)
+	msg := fmt.Sprintf("Cloud Control %s failed: type=%q identifier=%q task_id=%q request_id=%q error_code=%q status_message=%q event_time=%s attempts=%d class=%s",
+		e.Kind, e.TypeName, e.Identifier, e.TaskID, e.RequestID, e.ErrorCode, displayableStatusMessage(e.StatusMessage), eventTime, e.Attempts, e.Class)
+	if e.Prior == nil {
+		return msg
+	}
+	return fmt.Sprintf("%s (%s)", msg, formatPriorFailure(e.Prior))
+}
+
+func formatPriorFailure(prior *OperationError) string {
+	priorTime := "-"
+	if !prior.EventTime.IsZero() {
+		priorTime = prior.EventTime.Format(time.RFC3339)
+	}
+	return fmt.Sprintf("prior_failure: task_id=%q request_id=%q error_code=%q status_message=%q event_time=%s class=%s",
+		prior.TaskID, prior.RequestID, prior.ErrorCode, displayableStatusMessage(prior.StatusMessage), priorTime, prior.Class)
+}
+
+func wrapWithPriorFailure(err error, first *OperationError) error {
+	if err == nil || first == nil {
+		return err
+	}
+	var opErr *OperationError
+	if errors.As(err, &opErr) {
+		return err
+	}
+	return fmt.Errorf("%w (%s)", err, formatPriorFailure(first))
+}
+
+func attachPriorFailure(current, first *OperationError) {
+	if current == nil || first == nil || current == first {
+		return
+	}
+	if current.ErrorCode == first.ErrorCode && displayableStatusMessage(current.StatusMessage) == displayableStatusMessage(first.StatusMessage) {
+		return
+	}
+	priorCopy := *first
+	priorCopy.StatusMessage = displayableStatusMessage(first.StatusMessage)
+	priorCopy.Prior = nil
+	priorCopy.Cause = nil
+	current.Prior = &priorCopy
+}
+
+type sdkErrorInfo struct {
+	statusCode       int
+	requestID        string
+	code             string
+	message          string
+	isRequestFailure bool
+	hasOrig          bool
+}
+
+func extractSDKError(err error) (sdkErrorInfo, bool) {
+	var rf volcengineerr.RequestFailure
+	if errors.As(err, &rf) {
+		return sdkErrorInfo{
+			statusCode:       rf.StatusCode(),
+			requestID:        rf.RequestID(),
+			code:             rf.Code(),
+			message:          rf.Message(),
+			isRequestFailure: true,
+			hasOrig:          rf.OrigErr() != nil,
+		}, true
+	}
+	var ve volcengineerr.Error
+	if errors.As(err, &ve) {
+		return sdkErrorInfo{
+			code:    ve.Code(),
+			message: ve.Message(),
+			hasOrig: ve.OrigErr() != nil,
+		}, true
+	}
+	return sdkErrorInfo{}, false
+}
+
+func (op Operation) newError(attempt int, class FailureClass) *OperationError {
+	return &OperationError{
+		Kind:       op.Kind,
+		TypeName:   op.TypeName,
+		Identifier: op.Identifier,
+		Attempts:   attempt,
+		Class:      class,
+	}
+}
+
+func normalizeSubmitError(op Operation, attempt int, firstFailure *OperationError, lastErr, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return wrapLast(err, lastErr, firstFailure)
+	}
+	if info, ok := extractSDKError(err); ok && (info.isRequestFailure || !info.hasOrig) {
+		opErr := op.newError(attempt, FailureTerminal)
+		opErr.RequestID = info.requestID
+		opErr.ErrorCode = info.code
+		opErr.StatusMessage = info.message
+		opErr.Cause = err
+		attachPriorFailure(opErr, firstFailure)
+		return opErr
+	}
+	return wrapLast(err, lastErr, firstFailure)
+}
+
+func wrapNotFoundSubmitError(op Operation, attempt int, firstFailure *OperationError, err error) error {
+	opErr := op.newError(attempt, FailureNotFound)
+	opErr.Cause = err
+
+	info, hasSDK := extractSDKError(err)
+	if hasSDK {
+		opErr.RequestID = info.requestID
+		opErr.ErrorCode = info.code
+	}
+
+	var nf *tfresource.NotFoundError
+	errors.As(err, &nf)
+
+	var rawReason string
+	switch {
+	case nf != nil && displayableNotFoundReason(nf.Message) != "":
+		// Honor an explicit user-facing NotFoundError.Message before falling
+		// back to SDK fields or LastError so internal details never leak.
+		rawReason = nf.Message
+	case hasSDK:
+		rawReason = info.message
+	case nf != nil && nf.LastError != nil:
+		rawReason = nf.LastError.Error()
+	default:
+		rawReason = err.Error()
+	}
+
+	return newNotFoundError(opErr, rawReason, firstFailure)
+}
+
+// newNotFoundError finalizes a Cloud Control NotFound OperationError into a
+// tfresource.NotFoundError. Both synchronous submit NotFound errors (HTTP 404,
+// SDK NotFound, compatibility text errors) and asynchronous GetTask FAILED
+// NotFound events share this path so StatusMessage always surfaces only a
+// single displayable reason line while preserving ErrorCode, TaskID,
+// RequestID, and any Prior failure.
+func newNotFoundError(opErr *OperationError, rawReason string, firstFailure *OperationError) *tfresource.NotFoundError {
+	opErr.Class = FailureNotFound
+	opErr.StatusMessage = displayableNotFoundReason(rawReason)
+	if opErr.ErrorCode == "" && opErr.StatusMessage != "" {
+		opErr.ErrorCode = "NotFound"
+	}
+	attachPriorFailure(opErr, firstFailure)
+	return &tfresource.NotFoundError{
+		LastError: opErr,
+		Message:   opErr.Error(),
+	}
+}
+
+// displayableStatusMessage returns the first bounded, user-facing summary line
+// from a Cloud Control status or error message so trailing detail lines (such
+// as request dumps) never surface in Terraform diagnostics or prior_failure
+// summaries.
+func displayableStatusMessage(text string) string {
+	return firstDisplayableLine(text, false)
+}
+
+// displayableNotFoundReason extracts a single bounded, user-facing reason line
+// from a NotFound message, skipping the generic "couldn't find resource"
+// placeholder and stopping at the first displayable line so trailing detail
+// lines (even if they reference HandlerErrorCode: NotFound) are never promoted.
+func displayableNotFoundReason(text string) string {
+	return firstDisplayableLine(text, true)
+}
+
+func firstDisplayableLine(text string, skipGenericNotFound bool) string {
+	if text == "" {
+		return ""
+	}
+	normalized := strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
+		msg := strings.Join(strings.Fields(strings.TrimSpace(line)), " ")
+		if msg == "" {
+			continue
+		}
+		if skipGenericNotFound && msg == "couldn't find resource" {
+			// Do not advance into subsequent lines (which may contain trailing
+			// request_detail lines); omit the reason and let structured fields
+			// (error_code, request_id, task_id) identify the failure.
+			return ""
+		}
+		const maxDisplayableStatusLen = 512
+		if runes := []rune(msg); len(runes) > maxDisplayableStatusLen {
+			msg = string(runes[:maxDisplayableStatusLen]) + "..."
+		}
+		return msg
+	}
+	return ""
 }
 
 // submission is the normalized view of a Create/Update/Delete response.
@@ -154,20 +358,24 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 	token := op.StableToken
 	backoff := timing.InitialBackoff
 	var lastErr error
+	var firstFailure *OperationError
 
 	for attempt := 1; attempt <= timing.MaxAttempts; attempt++ {
 		attemptStart := time.Now()
 		sub, err := op.submit(ctx, api, token)
 		if err != nil {
 			if tfresource.NotFound(err) {
-				return nil, err
+				return nil, wrapNotFoundSubmitError(op, attempt, firstFailure, err)
 			}
 			if !isRetryableTransportError(err) {
-				return nil, err
+				return nil, normalizeSubmitError(op, attempt, firstFailure, lastErr, err)
 			}
 			// The request may or may not have been accepted; keep the same token so
 			// a resubmission is idempotent against the server.
 			lastErr = err
+			if attempt == timing.MaxAttempts {
+				break
+			}
 			tflog.Warn(ctx, "Cloud Control submission failed, retrying with the same token", map[string]interface{}{
 				"operation": string(op.Kind),
 				"type":      op.TypeName,
@@ -176,7 +384,7 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 				"error":     err.Error(),
 			})
 			if err := sleep(ctx, backoff); err != nil {
-				return nil, wrapLast(err, lastErr)
+				return nil, wrapLast(err, lastErr, firstFailure)
 			}
 			backoff = nextBackoff(backoff, timing.MaxBackoff)
 			continue
@@ -200,11 +408,11 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 			return &Result{Event: &event, TaskID: taskID, Attempts: attempt}, nil
 		case base.IN_PROGRESS, base.PENDING:
 			if taskID == "" {
-				return nil, fmt.Errorf("Cloud Control %s returned %s without a task ID (request_id=%q)", op.Kind, status, sub.requestID)
+				return nil, wrapWithPriorFailure(fmt.Errorf("Cloud Control %s returned %s without a task ID (request_id=%q)", op.Kind, status, sub.requestID), firstFailure)
 			}
 			polled, err := awaitTask(ctx, api, taskID, timing)
 			if err != nil {
-				return nil, err
+				return nil, wrapWithPriorFailure(err, firstFailure)
 			}
 			if util.ToString(polled.OperationStatus) == base.SUCCESS {
 				return &Result{Event: polled, TaskID: taskID, Attempts: attempt}, nil
@@ -213,30 +421,25 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 		case base.FAILED:
 			// handled below
 		default:
-			return nil, fmt.Errorf("Cloud Control %s returned an unexpected status: status=%q request_id=%q task_id=%q", op.Kind, status, sub.requestID, taskID)
+			return nil, wrapWithPriorFailure(fmt.Errorf("Cloud Control %s returned an unexpected status: status=%q request_id=%q task_id=%q", op.Kind, status, sub.requestID, taskID), firstFailure)
 		}
 
 		// FAILED verdict, either synchronous or after polling.
-		opErr := &OperationError{
-			Kind:          op.Kind,
-			TypeName:      op.TypeName,
-			Identifier:    op.Identifier,
-			TaskID:        util.ToString(event.TaskID),
-			RequestID:     sub.requestID,
-			ErrorCode:     util.ToString(event.ErrorCode),
-			StatusMessage: util.ToString(event.StatusMessage),
-			EventTime:     event.EventTime,
-			Attempts:      attempt,
-		}
+		opErr := op.newError(attempt, "")
+		opErr.TaskID = util.ToString(event.TaskID)
+		opErr.RequestID = sub.requestID
+		opErr.ErrorCode = util.ToString(event.ErrorCode)
+		opErr.StatusMessage = util.ToString(event.StatusMessage)
+		opErr.EventTime = event.EventTime
 		if isCloudControlNotFoundProgressEvent(&event) {
-			opErr.Class = FailureNotFound
-			return nil, &tfresource.NotFoundError{LastError: opErr}
+			return nil, newNotFoundError(opErr, opErr.StatusMessage, firstFailure)
 		}
 		if op.Kind == OperationCreate && util.ToString(event.Identifier) != "" {
 			// A failed create that already produced an identifier may have left a
 			// partial resource behind. Re-submitting would risk a duplicate.
 			opErr.Class = FailureTerminal
 			opErr.Identifier = util.ToString(event.Identifier)
+			attachPriorFailure(opErr, firstFailure)
 			return nil, opErr
 		}
 		replay := isReplay(event.EventTime, attemptStart, timing.ReplaySkew)
@@ -244,6 +447,10 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 		if replay && opErr.Class != FailureRetryable {
 			opErr.Class = FailureReplayed
 		}
+		if firstFailure == nil {
+			firstFailure = opErr
+		}
+		attachPriorFailure(opErr, firstFailure)
 		lastErr = opErr
 		if opErr.Class == FailureTerminal {
 			return nil, opErr
@@ -263,7 +470,7 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 		})
 		token = AttemptToken(op.StableToken)
 		if err := sleep(ctx, backoff); err != nil {
-			return nil, wrapLast(err, lastErr)
+			return nil, wrapLast(err, lastErr, firstFailure)
 		}
 		backoff = nextBackoff(backoff, timing.MaxBackoff)
 	}
@@ -271,7 +478,7 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 	if lastErr == nil {
 		lastErr = fmt.Errorf("Cloud Control %s exhausted %d attempts", op.Kind, timing.MaxAttempts)
 	}
-	return nil, lastErr
+	return nil, wrapWithPriorFailure(lastErr, firstFailure)
 }
 
 func (op Operation) validate() error {
@@ -339,7 +546,7 @@ func (op Operation) submit(ctx context.Context, api API, token string) (*submiss
 			TargetState: op.TargetState,
 		})
 		if err != nil {
-			return nil, err
+			return nil, wrapCloudControlNotFound(err)
 		}
 		if out == nil || out.OperationStatus == nil {
 			return nil, errors.New("Cloud Control CreateResource returned an empty operation status")
@@ -431,9 +638,41 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func wrapLast(ctxErr, last error) error {
-	if last == nil {
-		return ctxErr
+func formatErrorSummary(err error) string {
+	if err == nil {
+		return ""
 	}
-	return fmt.Errorf("%w (last Cloud Control verdict: %v)", ctxErr, last)
+	var opErr *OperationError
+	if errors.As(err, &opErr) {
+		return opErr.Error()
+	}
+	if info, ok := extractSDKError(err); ok {
+		if info.isRequestFailure {
+			return fmt.Sprintf("status_code=%d request_id=%q error_code=%q status_message=%q",
+				info.statusCode, info.requestID, info.code, displayableStatusMessage(info.message))
+		}
+		return fmt.Sprintf("error_code=%q status_message=%q",
+			info.code, displayableStatusMessage(info.message))
+	}
+	return displayableStatusMessage(err.Error())
+}
+
+func wrapLast(err, last error, firstFailure *OperationError) error {
+	if last == nil && firstFailure == nil {
+		return err
+	}
+	var parts []string
+	if last != nil {
+		if summary := formatErrorSummary(last); summary != "" {
+			parts = append(parts, "last Cloud Control verdict: "+summary)
+		}
+	}
+	var opErr *OperationError
+	if firstFailure != nil && (last == nil || !errors.As(last, &opErr)) {
+		parts = append(parts, formatPriorFailure(firstFailure))
+	}
+	if len(parts) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w (%s)", err, strings.Join(parts, "; "))
 }
