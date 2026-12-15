@@ -494,7 +494,7 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 			if taskID == "" {
 				return nil, finalizeNonOperationError(ctx, fmt.Errorf("Cloud Control %s returned %s without a task ID (request_id=%q)", op.Kind, status, sub.requestID), firstFailure)
 			}
-			polled, err := awaitTask(ctx, api, taskID, timing)
+			polled, err := awaitTask(ctx, api, taskID, status, timing)
 			if err != nil {
 				return nil, finalizeNonOperationError(ctx, err, firstFailure)
 			}
@@ -672,16 +672,31 @@ func (op Operation) submit(ctx context.Context, api API, token string) (*submiss
 // awaitTask polls GetTask until the task leaves IN_PROGRESS/PENDING. It
 // returns the terminal event for both SUCCESS and FAILED so the caller can
 // classify FAILED consistently with synchronous failures.
-func awaitTask(ctx context.Context, api API, taskID string, timing Timing) (*cloudcontrol.ProgressEvent, error) {
-	if err := sleep(ctx, timing.InitialPoll); err != nil {
-		return nil, err
-	}
+func awaitTask(ctx context.Context, api API, taskID, lastStatus string, timing Timing) (*cloudcontrol.ProgressEvent, error) {
+	started := time.Now()
+	polls := 0
 	failures := 0
 	var lastPollErr error
+	waitError := func(err error) error {
+		prefix := fmt.Sprintf("await get task %q (last_status=%s, elapsed=%s, polls=%d)",
+			taskID, lastStatus, time.Since(started).Round(time.Millisecond), polls)
+		outErr := newSummarizedError(ctx, prefix, err)
+		if lastPollErr != nil {
+			return wrapLast(ctx, outErr, newSummarizedError(ctx, fmt.Sprintf("invoke get task %q", taskID), lastPollErr), nil)
+		}
+		return outErr
+	}
+	if err := sleep(ctx, timing.InitialPoll); err != nil {
+		return nil, waitError(err)
+	}
 	for {
+		polls++
 		out, err := api.GetTaskWithContext(ctx, &cloudcontrol.GetTaskInput{TaskID: util.StringPtr(taskID)})
 		if err != nil {
 			if !isRetryableTransportError(ctx, err) {
+				if contextCause(ctx, err) != nil {
+					return nil, waitError(err)
+				}
 				return nil, newSummarizedError(ctx, fmt.Sprintf("invoke get task %q", taskID), err)
 			}
 			lastPollErr = err
@@ -695,21 +710,19 @@ func awaitTask(ctx context.Context, api API, taskID string, timing Timing) (*clo
 			if out == nil || out.OperationStatus == nil {
 				return nil, fmt.Errorf("get task %q returned an empty operation status", taskID)
 			}
-			switch util.ToString(out.OperationStatus) {
+			lastStatus = util.ToString(out.OperationStatus)
+			switch lastStatus {
 			case base.SUCCESS, base.FAILED:
 				event := out.ProgressEvent
 				return &event, nil
 			case base.IN_PROGRESS, base.PENDING:
 			default:
 				return nil, fmt.Errorf("get task returned an unexpected status: status=%q task_id=%q type=%q identifier=%q",
-					util.ToString(out.OperationStatus), util.ToString(out.TaskID), util.ToString(out.TypeName), util.ToString(out.Identifier))
+					lastStatus, util.ToString(out.TaskID), util.ToString(out.TypeName), util.ToString(out.Identifier))
 			}
 		}
 		if err := sleep(ctx, timing.PollInterval); err != nil {
-			if lastPollErr != nil {
-				return nil, wrapLast(ctx, err, newSummarizedError(ctx, fmt.Sprintf("invoke get task %q", taskID), lastPollErr), nil)
-			}
-			return nil, newSummarizedError(ctx, fmt.Sprintf("await get task %q", taskID), err)
+			return nil, waitError(err)
 		}
 	}
 }
