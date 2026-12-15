@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/volcengine/volcengine-go-sdk/volcengine/request"
@@ -242,6 +243,45 @@ func TestRunDeleteInProgressTaskIsPolledNotResubmitted(t *testing.T) {
 	if f.submits != 1 || res.TaskID != "task-running" || len(f.getTasks) != 2 {
 		t.Fatalf("submits=%d task=%q getTasks=%d", f.submits, res.TaskID, len(f.getTasks))
 	}
+}
+
+func TestRunAwaitTaskTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeCC()
+		op := deleteOp(fastTiming())
+		op.Timing.PollInterval = 10 * time.Millisecond
+		op.Timeout = 15 * time.Millisecond
+		f.byToken[op.StableToken] = failed("task-old", "QuotaExceeded", "quota exceeded", time.Now().Add(-time.Hour))
+		f.verdicts = []cloudcontrol.ProgressEvent{event(base.PENDING, "task-new", time.Now())}
+		f.tasks["task-new"] = []cloudcontrol.ProgressEvent{event(base.IN_PROGRESS, "task-new", time.Now())}
+		pollErr := errors.New("connection reset")
+		f.getErrs = []error{nil, pollErr}
+
+		_, err := Run(context.Background(), f, op)
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, pollErr) {
+			t.Fatalf("want deadline and last poll error, got %v", err)
+		}
+		// The first millisecond was spent in retry backoff, outside awaitTask.
+		want := `await get task "task-new" (last_status=IN_PROGRESS, elapsed=14ms, polls=2): context deadline exceeded`
+		if !strings.HasPrefix(err.Error(), want) || !strings.Contains(err.Error(), `prior_failure: task_id="task-old"`) {
+			t.Fatalf("missing wait diagnostics or prior failure: %v", err)
+		}
+	})
+}
+
+func TestRunAwaitTaskCanceledBeforeFirstPoll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeCC()
+		f.verdicts = []cloudcontrol.ProgressEvent{event(base.PENDING, "task-new", time.Now())}
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(50*time.Millisecond, cancel)
+
+		_, err := Run(ctx, f, deleteOp(nil))
+		want := `await get task "task-new" (last_status=PENDING, elapsed=50ms, polls=0): context canceled`
+		if !errors.Is(err, context.Canceled) || err.Error() != want {
+			t.Fatalf("got %v, want %s", err, want)
+		}
+	})
 }
 
 func TestRunDeleteNotFoundStopsWithoutResubmit(t *testing.T) {
