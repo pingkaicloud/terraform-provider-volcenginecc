@@ -446,12 +446,16 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 	defer cancel()
 
 	token := op.StableToken
+	var tokenStart time.Time
 	backoff := timing.InitialBackoff
 	var lastErr error
 	var firstFailure *OperationError
 
 	for attempt := 1; attempt <= timing.MaxAttempts; attempt++ {
 		attemptStart := time.Now()
+		if tokenStart.IsZero() {
+			tokenStart = attemptStart
+		}
 		sub, err := op.submit(ctx, api, token)
 		if err != nil {
 			if tfresource.NotFound(err) {
@@ -499,7 +503,7 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 				Event:    &event,
 				TaskID:   taskID,
 				Attempts: attempt,
-				Replayed: op.Kind == OperationUpdate && isReplay(event.EventTime, attemptStart, updateSuccessReplaySkew),
+				Replayed: op.Kind == OperationUpdate && isReplay(event.EventTime, tokenStart, updateSuccessReplaySkew),
 			}, nil
 		case base.IN_PROGRESS, base.PENDING:
 			if taskID == "" {
@@ -564,6 +568,7 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 			"class":      string(opErr.Class),
 		})
 		token = AttemptToken(op.StableToken)
+		tokenStart = time.Time{}
 		if err := sleep(ctx, backoff); err != nil {
 			return nil, wrapLast(ctx, err, lastErr, firstFailure)
 		}

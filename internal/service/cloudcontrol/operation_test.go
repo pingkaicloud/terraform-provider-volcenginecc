@@ -576,6 +576,34 @@ func TestRunSuccessReplay(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("same-token transport retry is not treated as replay", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeCC()
+		// EventTime is 3s before tokenStart (within 5s skew), and backoff is 2.1s,
+		// so attemptStart - EventTime = 5.1s (> 5s) while tokenStart - EventTime = 3s (< 5s).
+		firstSubmitTime := time.Now().Add(-3 * time.Second)
+		f.submitErrs = []error{
+			volcengineerr.NewRequestFailure(volcengineerr.New("ServiceUnavailable", "gateway 503", nil), 503, "req-503"),
+			nil,
+		}
+		f.verdicts = []cloudcontrol.ProgressEvent{event(base.SUCCESS, "task-ok", firstSubmitTime)}
+		timing := fastTiming()
+		timing.InitialBackoff = 2100 * time.Millisecond
+		res, err := Run(context.Background(), f, Operation{
+			Kind:        OperationUpdate,
+			TypeName:    testType,
+			Identifier:  testID,
+			StableToken: "stable",
+			Timing:      timing,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Replayed || f.submits != 2 || len(f.tokens) != 1 || f.tokens[0] != "stable" {
+			t.Fatalf("Replayed=%t submits=%d tokens=%v, want false, 2, [stable]", res.Replayed, f.submits, f.tokens)
+		}
+	})
 }
 
 func TestRunUpdateReplayedConflictRetries(t *testing.T) {
