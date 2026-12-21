@@ -606,6 +606,51 @@ func TestRunSuccessReplay(t *testing.T) {
 	})
 }
 
+func TestRunConcurrentModificationWithIndexedRemoveDoesNotRetryInPlace(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+
+	t.Run("indexed remove stops immediately", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeCC()
+		f.verdicts = []cloudcontrol.ProgressEvent{
+			failed("task-cm", "ConcurrentModification", "concurrent update", now),
+			event(base.SUCCESS, "task-ok", now),
+		}
+		_, err := Run(context.Background(), f, Operation{
+			Kind:          OperationUpdate,
+			TypeName:      testType,
+			Identifier:    testID,
+			PatchDocument: []any{map[string]any{"op": "remove", "path": "/Lifecycle/0"}},
+			StableToken:   "stable",
+			Timing:        fastTiming(),
+		})
+		if err == nil || f.submits != 1 {
+			t.Fatalf("err=%v submits=%d, want terminal error after 1 submit", err, f.submits)
+		}
+	})
+
+	t.Run("non-indexed remove still retries", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeCC()
+		f.verdicts = []cloudcontrol.ProgressEvent{
+			failed("task-cm", "ConcurrentModification", "concurrent update", now),
+			event(base.SUCCESS, "task-ok", now),
+		}
+		res, err := Run(context.Background(), f, Operation{
+			Kind:          OperationUpdate,
+			TypeName:      testType,
+			Identifier:    testID,
+			PatchDocument: []any{map[string]any{"op": "remove", "path": "/Policy"}},
+			StableToken:   "stable",
+			Timing:        fastTiming(),
+		})
+		if err != nil || res == nil || f.submits != 2 {
+			t.Fatalf("res=%v err=%v submits=%d, want success after 2 submits", res, err, f.submits)
+		}
+	})
+}
+
 func TestRunUpdateReplayedConflictRetries(t *testing.T) {
 	t.Parallel()
 	f := newFakeCC()

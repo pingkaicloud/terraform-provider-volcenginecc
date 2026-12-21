@@ -543,6 +543,12 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 		}
 		replay := isReplay(event.EventTime, attemptStart, timing.ReplaySkew)
 		opErr.Class = classifyFailure(&event)
+		// Do not retry an indexed remove patch in place after ConcurrentModification;
+		// the remote array order may have changed and requires a fresh read/plan.
+		if op.Kind == OperationUpdate && opErr.Class == FailureRetryable &&
+			hasIndexedRemove(op.PatchDocument) && isConcurrentModificationEvent(&event) {
+			opErr.Class = FailureTerminal
+		}
 		if replay && opErr.Class != FailureRetryable {
 			opErr.Class = FailureReplayed
 		}
@@ -741,6 +747,49 @@ func awaitTask(ctx context.Context, api API, taskID, lastStatus string, timing T
 			return nil, waitError(err)
 		}
 	}
+}
+
+func hasIndexedRemove(patch []any) bool {
+	for _, item := range patch {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		op, _ := m["op"].(string)
+		path, _ := m["path"].(string)
+		if !strings.EqualFold(op, "remove") {
+			continue
+		}
+		for _, seg := range strings.Split(path, "/") {
+			if isArrayIndexSegment(seg) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isArrayIndexSegment(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isConcurrentModificationEvent(event *cloudcontrol.ProgressEvent) bool {
+	if event == nil {
+		return false
+	}
+	match := func(c string) bool {
+		return strings.Contains(strings.ToLower(c), "concurrentmodification")
+	}
+	return hasErrorCode(util.ToString(event.ErrorCode), match) ||
+		hasErrorCode(util.ToString(event.StatusMessage), match)
 }
 
 func sleep(ctx context.Context, d time.Duration) error {
