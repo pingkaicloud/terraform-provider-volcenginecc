@@ -97,7 +97,7 @@ type Result struct {
 	Event    *cloudcontrol.ProgressEvent
 	TaskID   string
 	Attempts int
-	Replayed bool // A synchronous update success predates this attempt.
+	Replayed bool // Direct synchronous update success; caller should verify live state.
 }
 
 // OperationError carries the last Cloud Control verdict for a failed
@@ -494,7 +494,7 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 				Event:    &event,
 				TaskID:   taskID,
 				Attempts: attempt,
-				Replayed: op.Kind == OperationUpdate && isReplay(event.EventTime, attemptStart, timing.ReplaySkew),
+				Replayed: op.Kind == OperationUpdate,
 			}, nil
 		case base.IN_PROGRESS, base.PENDING:
 			if taskID == "" {

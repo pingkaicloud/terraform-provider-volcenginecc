@@ -884,13 +884,23 @@ func (r *genericResource) Update(ctx context.Context, request resource.UpdateReq
 		r.finalizeUpdateState(ctx, id, copyPlan, response)
 		return
 	}
+	tokenCurrent, err := r.stripComputedOnlyFields(currentDesiredState)
+	if err != nil {
+		response.Diagnostics.AddError("Creation Of JSON Patch Unsuccessful", err.Error())
+		return
+	}
+	tokenPlanned, err := r.stripComputedOnlyFields(plannedDesiredState)
+	if err != nil {
+		response.Diagnostics.AddError("Creation Of JSON Patch Unsuccessful", err.Error())
+		return
+	}
 	op := tfcloudcontrol.Operation{
 		Kind:          tfcloudcontrol.OperationUpdate,
 		TypeName:      r.ccTypeName,
 		Region:        r.provider.Region(ctx),
 		Identifier:    id,
 		PatchDocument: PatchDocumentArray,
-		StableToken:   tfcloudcontrol.UpdateOperationToken(r.ccTypeName, id, currentDesiredState, plannedDesiredState),
+		StableToken:   tfcloudcontrol.UpdateOperationToken(r.ccTypeName, id, tokenCurrent, tokenPlanned),
 		Timeout:       r.updateTimeout,
 	}
 	res, err := tfcloudcontrol.Run(ctx, cloudControlClient, op)
@@ -1000,16 +1010,61 @@ func (r *genericResource) handleReplayedUpdate(ctx context.Context, client *clou
 	if err != nil {
 		return err
 	}
-	if remote == target {
+	cmpRemote, err := r.stripComputedOnlyFields(remote)
+	if err != nil {
+		return err
+	}
+	cmpTarget, err := r.stripComputedOnlyFields(target)
+	if err != nil {
+		return err
+	}
+	cmpCurrent, err := r.stripComputedOnlyFields(current)
+	if err != nil {
+		return err
+	}
+	if cmpRemote == cmpTarget {
 		return nil
 	}
-	if remote != current {
+	if cmpRemote != cmpCurrent {
 		return fmt.Errorf("replayed update for %s %q found live state different from both the baseline and the plan. Refresh state and replan before retrying", op.TypeName, op.Identifier)
 	}
 
 	op.StableToken = tfcloudcontrol.AttemptToken(op.StableToken)
 	_, err = tfcloudcontrol.Run(ctx, client, op)
 	return err
+}
+
+// Strip schema-declared read-only (Computed && !Optional && !Required) top-level
+// attributes so volatile fields like UpdateTime do not churn update tokens or
+// cause false drift during replay verification.
+func (r *genericResource) stripComputedOnlyFields(doc string) (string, error) {
+	if len(r.tfSchema.Attributes) == 0 || len(r.ccToTfNameMap) == 0 {
+		return doc, nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(doc), &m); err != nil {
+		return "", err
+	}
+	changed := false
+	for ccKey := range m {
+		tfName, ok := r.ccToTfNameMap[ccKey]
+		if !ok {
+			continue
+		}
+		attr := r.tfSchema.Attributes[tfName]
+		if attr != nil && attr.IsComputed() && !attr.IsOptional() && !attr.IsRequired() {
+			delete(m, ccKey)
+			changed = true
+		}
+	}
+	if !changed {
+		return doc, nil
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 // Keep only keys present in current or planned so read-only cloud properties

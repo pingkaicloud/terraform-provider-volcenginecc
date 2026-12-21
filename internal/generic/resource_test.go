@@ -37,8 +37,9 @@ func TestUpdateReplayedSuccess(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	s := schema.Schema{Attributes: map[string]schema.Attribute{
-		"id":     schema.StringAttribute{Computed: true},
-		"policy": schema.StringAttribute{Optional: true},
+		"id":          schema.StringAttribute{Computed: true},
+		"update_time": schema.StringAttribute{Computed: true},
+		"policy":      schema.StringAttribute{Optional: true},
 		"lifecycle_config": schema.SetNestedAttribute{
 			Optional: true,
 			NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
@@ -55,13 +56,13 @@ func TestUpdateReplayedSuccess(t *testing.T) {
 		}
 		return v
 	}
-	prior := bucket(`{"id":"bucket","lifecycle_config":[{"lifecycle_rule_id":"a"},{"lifecycle_rule_id":"b"}]}`)
-	plan := bucket(`{"id":"bucket","lifecycle_config":[{"lifecycle_rule_id":"b"}]}`)
-	const baseline = `{"Lifecycle":[{"LifecycleRuleId":"a"},{"LifecycleRuleId":"b"}]}`
-	const target = `{"Lifecycle":[{"LifecycleRuleId":"b"}]}`
+	prior := bucket(`{"id":"bucket","update_time":"2026-12-21T00:00:00Z","lifecycle_config":[{"lifecycle_rule_id":"a"},{"lifecycle_rule_id":"b"}]}`)
+	plan := bucket(`{"id":"bucket","update_time":"2026-12-21T00:00:00Z","lifecycle_config":[{"lifecycle_rule_id":"b"}]}`)
+	const baseline = `{"Lifecycle":[{"LifecycleRuleId":"a"},{"LifecycleRuleId":"b"}],"UpdateTime":"2026-12-21T00:00:00Z"}`
+	const target = `{"Lifecycle":[{"LifecycleRuleId":"b"}],"UpdateTime":"2026-12-21T00:00:05Z"}`
 	stable := tfcloudcontrol.UpdateOperationToken(volcengineTOSBucketType, "bucket",
-		`{"ID":"bucket","Lifecycle":[{"LifecycleRuleId":"a"},{"LifecycleRuleId":"b"}]}`,
-		`{"ID":"bucket","Lifecycle":[{"LifecycleRuleId":"b"}]}`)
+		`{"Lifecycle":[{"LifecycleRuleId":"a"},{"LifecycleRuleId":"b"}]}`,
+		`{"Lifecycle":[{"LifecycleRuleId":"b"}]}`)
 
 	for _, tc := range []struct {
 		name, live string
@@ -69,10 +70,10 @@ func TestUpdateReplayedSuccess(t *testing.T) {
 		drift      bool
 	}{
 		{"baseline", baseline, 2, false},
-		{"baseline with readonly fields", `{"Lifecycle":[{"LifecycleRuleId":"a"},{"LifecycleRuleId":"b"}],"CreationDate":"2026-12-21T00:00:00Z","ExtranetEndpoint":"tos-cn-shanghai.volces.com"}`, 2, false},
+		{"baseline with changed readonly fields", `{"Lifecycle":[{"LifecycleRuleId":"a"},{"LifecycleRuleId":"b"}],"UpdateTime":"2026-12-21T00:00:09Z","CreationDate":"2026-12-21T00:00:00Z","ExtranetEndpoint":"tos-cn-shanghai.volces.com"}`, 2, false},
 		{"already applied", target, 1, false},
-		{"already applied with readonly fields", `{"Lifecycle":[{"LifecycleRuleId":"b"}],"CreationDate":"2026-12-21T00:00:00Z","ExtranetEndpoint":"tos-cn-shanghai.volces.com"}`, 1, false},
-		{"cosmetic prefix", `{"Lifecycle":[{"Prefix":"","LifecycleRuleId":"b"}]}`, 1, false},
+		{"already applied with readonly fields", `{"Lifecycle":[{"LifecycleRuleId":"b"}],"UpdateTime":"2026-12-21T00:00:09Z","CreationDate":"2026-12-21T00:00:00Z","ExtranetEndpoint":"tos-cn-shanghai.volces.com"}`, 1, false},
+		{"cosmetic prefix", `{"Lifecycle":[{"Prefix":"","LifecycleRuleId":"b"}],"UpdateTime":"2026-12-21T00:00:05Z"}`, 1, false},
 		{"drift", `{"Lifecycle":[{"LifecycleRuleId":"c"}]}`, 1, true},
 		{"reordered baseline", `{"Lifecycle":[{"LifecycleRuleId":"b"},{"LifecycleRuleId":"a"}]}`, 1, true},
 	} {
@@ -100,7 +101,8 @@ func TestUpdateReplayedSuccess(t *testing.T) {
 					tokens = append(tokens, *input.ClientToken)
 					when := time.Now()
 					if len(tokens) == 1 {
-						when = when.Add(-time.Hour)
+						// Verify recent (<60s) synchronous SUCCESS still triggers live state check.
+						when = when.Add(-10 * time.Second)
 					}
 					result = map[string]any{"OperationStatus": base.SUCCESS, "EventTime": when.UTC().Format(time.RFC3339)}
 				default:
@@ -111,7 +113,7 @@ func TestUpdateReplayedSuccess(t *testing.T) {
 			})
 			r := genericResource{ccTypeName: volcengineTOSBucketType, tfSchema: s, provider: updateTestProvider{client: client}}
 			if err := resourceWithAttributeNameMap(map[string]string{
-				"lifecycle_config": "Lifecycle", "lifecycle_rule_id": "LifecycleRuleId", "prefix": "Prefix", "policy": "Policy",
+				"update_time": "UpdateTime", "lifecycle_config": "Lifecycle", "lifecycle_rule_id": "LifecycleRuleId", "prefix": "Prefix", "policy": "Policy",
 			})(&r); err != nil {
 				t.Fatal(err)
 			}

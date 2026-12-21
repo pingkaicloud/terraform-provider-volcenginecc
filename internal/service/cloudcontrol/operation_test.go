@@ -545,7 +545,7 @@ func TestRunSuccessReplay(t *testing.T) {
 		replayed bool
 	}{
 		{"old update", OperationUpdate, old, false, true},
-		{"fresh update", OperationUpdate, time.Now(), false, false},
+		{"recent update", OperationUpdate, time.Now().Add(-10 * time.Second), false, true},
 		{"polled update", OperationUpdate, old, true, false},
 		{"old create", OperationCreate, old, false, false},
 		{"old delete", OperationDelete, old, false, false},
