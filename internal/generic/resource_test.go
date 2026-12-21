@@ -141,6 +141,62 @@ func TestUpdateReplayedSuccess(t *testing.T) {
 	}
 }
 
+func TestStripNestedComputedOnlyAndWriteOnlyFields(t *testing.T) {
+	t.Parallel()
+	s := schema.Schema{Attributes: map[string]schema.Attribute{
+		"description": schema.StringAttribute{Optional: true},
+		"secret":      schema.StringAttribute{Optional: true},
+		"node_config": schema.SingleNestedAttribute{
+			Optional: true,
+			Attributes: map[string]schema.Attribute{
+				"name": schema.StringAttribute{Optional: true},
+				"security": schema.SingleNestedAttribute{
+					Optional: true,
+					Attributes: map[string]schema.Attribute{
+						"security_strategy_enabled": schema.BoolAttribute{Computed: true},
+					},
+				},
+			},
+		},
+	}}
+	r := genericResource{
+		tfSchema:               s,
+		writeOnlyPropertyPaths: []string{"/properties/Secret"},
+	}
+	if err := resourceWithAttributeNameMap(map[string]string{
+		"description":               "Description",
+		"secret":                    "Secret",
+		"node_config":               "NodeConfig",
+		"name":                      "Name",
+		"security":                  "Security",
+		"security_strategy_enabled": "SecurityStrategyEnabled",
+	})(&r); err != nil {
+		t.Fatal(err)
+	}
+
+	docA := `{"Description":"a","Secret":"v1","NodeConfig":{"Name":"np","Security":{"SecurityStrategyEnabled":false}}}`
+	docB := `{"Description":"a","Secret":"v1","NodeConfig":{"Name":"np","Security":{"SecurityStrategyEnabled":true}}}`
+	gotA, err := r.stripComputedOnlyFields(docA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotB, err := r.stripComputedOnlyFields(docB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotA != gotB || !strings.Contains(gotA, `"Secret":"v1"`) || strings.Contains(gotA, "SecurityStrategyEnabled") {
+		t.Fatalf("stripComputedOnlyFields mismatch: gotA=%s gotB=%s", gotA, gotB)
+	}
+
+	cmp, err := r.stripReplayComparisonFields(docA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(cmp, "Secret") || strings.Contains(cmp, "SecurityStrategyEnabled") {
+		t.Fatalf("stripReplayComparisonFields must strip both write-only and nested computed-only fields: %s", cmp)
+	}
+}
+
 func TestPropertyPathToAttributePath(t *testing.T) {
 	testCases := []struct {
 		TestName      string

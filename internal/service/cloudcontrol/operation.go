@@ -82,6 +82,11 @@ type Timing struct {
 // DefaultOperationTimeout bounds an operation without an explicit timeout.
 const DefaultOperationTimeout = 120 * time.Minute
 
+// updateSuccessReplaySkew is a tight clock-skew tolerance for detecting a
+// cached synchronous SUCCESS on OperationUpdate without misclassifying a
+// fresh synchronous response (which could race with cloud read-after-write).
+const updateSuccessReplaySkew = 5 * time.Second
+
 var defaultTiming = Timing{
 	InitialPoll:         time.Second,
 	PollInterval:        10 * time.Second,
@@ -97,7 +102,7 @@ type Result struct {
 	Event    *cloudcontrol.ProgressEvent
 	TaskID   string
 	Attempts int
-	Replayed bool // Direct synchronous update success; caller should verify live state.
+	Replayed bool // Cached synchronous update success predating this attempt.
 }
 
 // OperationError carries the last Cloud Control verdict for a failed
@@ -494,7 +499,7 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 				Event:    &event,
 				TaskID:   taskID,
 				Attempts: attempt,
-				Replayed: op.Kind == OperationUpdate,
+				Replayed: op.Kind == OperationUpdate && isReplay(event.EventTime, attemptStart, updateSuccessReplaySkew),
 			}, nil
 		case base.IN_PROGRESS, base.PENDING:
 			if taskID == "" {

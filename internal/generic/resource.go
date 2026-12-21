@@ -1010,15 +1010,15 @@ func (r *genericResource) handleReplayedUpdate(ctx context.Context, client *clou
 	if err != nil {
 		return err
 	}
-	cmpRemote, err := r.stripComputedOnlyFields(remote)
+	cmpRemote, err := r.stripReplayComparisonFields(remote)
 	if err != nil {
 		return err
 	}
-	cmpTarget, err := r.stripComputedOnlyFields(target)
+	cmpTarget, err := r.stripReplayComparisonFields(target)
 	if err != nil {
 		return err
 	}
-	cmpCurrent, err := r.stripComputedOnlyFields(current)
+	cmpCurrent, err := r.stripReplayComparisonFields(current)
 	if err != nil {
 		return err
 	}
@@ -1034,9 +1034,9 @@ func (r *genericResource) handleReplayedUpdate(ctx context.Context, client *clou
 	return err
 }
 
-// Strip schema-declared read-only (Computed && !Optional && !Required) top-level
-// attributes so volatile fields like UpdateTime do not churn update tokens or
-// cause false drift during replay verification.
+// Strip schema-declared read-only (Computed && !Optional && !Required)
+// attributes recursively so volatile fields (e.g. UpdateTime, nested status)
+// do not churn update tokens or cause false drift during replay verification.
 func (r *genericResource) stripComputedOnlyFields(doc string) (string, error) {
 	if len(r.tfSchema.Attributes) == 0 || len(r.ccToTfNameMap) == 0 {
 		return doc, nil
@@ -1045,19 +1045,7 @@ func (r *genericResource) stripComputedOnlyFields(doc string) (string, error) {
 	if err := json.Unmarshal([]byte(doc), &m); err != nil {
 		return "", err
 	}
-	changed := false
-	for ccKey := range m {
-		tfName, ok := r.ccToTfNameMap[ccKey]
-		if !ok {
-			continue
-		}
-		attr := r.tfSchema.Attributes[tfName]
-		if attr != nil && attr.IsComputed() && !attr.IsOptional() && !attr.IsRequired() {
-			delete(m, ccKey)
-			changed = true
-		}
-	}
-	if !changed {
+	if !stripComputedOnlyFromMap(m, r.tfSchema.Attributes, r.ccToTfNameMap) {
 		return doc, nil
 	}
 	b, err := json.Marshal(m)
@@ -1065,6 +1053,109 @@ func (r *genericResource) stripComputedOnlyFields(doc string) (string, error) {
 		return "", err
 	}
 	return string(b), nil
+}
+
+// Strip both read-only and write-only attributes for live GetResource replay
+// comparison (GetResource never returns write-only properties).
+func (r *genericResource) stripReplayComparisonFields(doc string) (string, error) {
+	stripped, err := r.stripComputedOnlyFields(doc)
+	if err != nil || len(r.writeOnlyPropertyPaths) == 0 {
+		return stripped, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(stripped), &m); err != nil {
+		return "", err
+	}
+	for _, p := range r.writeOnlyPropertyPaths {
+		trimmed := strings.TrimPrefix(strings.TrimPrefix(p, "/properties/"), "/")
+		if trimmed != "" {
+			deletePropertyPath(m, strings.Split(trimmed, "/"))
+		}
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func stripComputedOnlyFromMap(m map[string]any, attrs map[string]schema.Attribute, ccToTf map[string]string) bool {
+	changed := false
+	for ccKey, val := range m {
+		tfName, ok := ccToTf[ccKey]
+		if !ok {
+			continue
+		}
+		attr := attrs[tfName]
+		if attr == nil {
+			continue
+		}
+		if attr.IsComputed() && !attr.IsOptional() && !attr.IsRequired() {
+			delete(m, ccKey)
+			changed = true
+			continue
+		}
+		switch a := attr.(type) {
+		case schema.SingleNestedAttribute:
+			if sub, ok := val.(map[string]any); ok && stripComputedOnlyFromMap(sub, a.Attributes, ccToTf) {
+				changed = true
+			}
+		case schema.ListNestedAttribute:
+			if stripComputedOnlyFromSlice(val, a.NestedObject.Attributes, ccToTf) {
+				changed = true
+			}
+		case schema.SetNestedAttribute:
+			if stripComputedOnlyFromSlice(val, a.NestedObject.Attributes, ccToTf) {
+				changed = true
+			}
+		case schema.MapNestedAttribute:
+			if subMap, ok := val.(map[string]any); ok {
+				for _, elem := range subMap {
+					if sub, ok := elem.(map[string]any); ok && stripComputedOnlyFromMap(sub, a.NestedObject.Attributes, ccToTf) {
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	return changed
+}
+
+func stripComputedOnlyFromSlice(val any, attrs map[string]schema.Attribute, ccToTf map[string]string) bool {
+	list, ok := val.([]any)
+	if !ok {
+		return false
+	}
+	changed := false
+	for _, elem := range list {
+		if sub, ok := elem.(map[string]any); ok && stripComputedOnlyFromMap(sub, attrs, ccToTf) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func deletePropertyPath(node any, parts []string) {
+	if len(parts) == 0 || node == nil {
+		return
+	}
+	if parts[0] == "*" {
+		if list, ok := node.([]any); ok {
+			for _, elem := range list {
+				deletePropertyPath(elem, parts[1:])
+			}
+		}
+		return
+	}
+	m, ok := node.(map[string]any)
+	if !ok {
+		return
+	}
+	if len(parts) == 1 {
+		delete(m, parts[0])
+		return
+	}
+	deletePropertyPath(m[parts[0]], parts[1:])
 }
 
 // Keep only keys present in current or planned so read-only cloud properties
