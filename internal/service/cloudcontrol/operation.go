@@ -72,7 +72,7 @@ type Timing struct {
 	// operation, counting the first stable-token submission.
 	MaxAttempts int
 	// ReplaySkew tolerates clock drift between the provider and Cloud Control
-	// when deciding whether a FAILED event is a replay of an older task.
+	// when deciding whether an event is a replay of an older task.
 	ReplaySkew time.Duration
 	// MaxTaskPollFailures is the number of consecutive GetTask transport
 	// failures tolerated before the operation gives up.
@@ -81,6 +81,11 @@ type Timing struct {
 
 // DefaultOperationTimeout bounds an operation without an explicit timeout.
 const DefaultOperationTimeout = 120 * time.Minute
+
+// updateSuccessReplaySkew is a tight clock-skew tolerance for detecting a
+// cached synchronous SUCCESS on OperationUpdate without misclassifying a
+// fresh synchronous response (which could race with cloud read-after-write).
+const updateSuccessReplaySkew = 5 * time.Second
 
 var defaultTiming = Timing{
 	InitialPoll:         time.Second,
@@ -97,6 +102,7 @@ type Result struct {
 	Event    *cloudcontrol.ProgressEvent
 	TaskID   string
 	Attempts int
+	Replayed bool // Cached synchronous update success predating this attempt.
 }
 
 // OperationError carries the last Cloud Control verdict for a failed
@@ -440,12 +446,16 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 	defer cancel()
 
 	token := op.StableToken
+	var tokenStart time.Time
 	backoff := timing.InitialBackoff
 	var lastErr error
 	var firstFailure *OperationError
 
 	for attempt := 1; attempt <= timing.MaxAttempts; attempt++ {
 		attemptStart := time.Now()
+		if tokenStart.IsZero() {
+			tokenStart = attemptStart
+		}
 		sub, err := op.submit(ctx, api, token)
 		if err != nil {
 			if tfresource.NotFound(err) {
@@ -489,7 +499,12 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 
 		switch status {
 		case base.SUCCESS:
-			return &Result{Event: &event, TaskID: taskID, Attempts: attempt}, nil
+			return &Result{
+				Event:    &event,
+				TaskID:   taskID,
+				Attempts: attempt,
+				Replayed: op.Kind == OperationUpdate && isReplay(event.EventTime, tokenStart, updateSuccessReplaySkew),
+			}, nil
 		case base.IN_PROGRESS, base.PENDING:
 			if taskID == "" {
 				return nil, finalizeNonOperationError(ctx, fmt.Errorf("Cloud Control %s returned %s without a task ID (request_id=%q)", op.Kind, status, sub.requestID), firstFailure)
@@ -528,6 +543,12 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 		}
 		replay := isReplay(event.EventTime, attemptStart, timing.ReplaySkew)
 		opErr.Class = classifyFailure(&event)
+		// Do not retry an indexed remove patch in place after ConcurrentModification;
+		// the remote array order may have changed and requires a fresh read/plan.
+		if op.Kind == OperationUpdate && opErr.Class == FailureRetryable &&
+			hasIndexedRemove(op.PatchDocument) && isConcurrentModificationEvent(&event) {
+			opErr.Class = FailureTerminal
+		}
 		if replay && opErr.Class != FailureRetryable {
 			opErr.Class = FailureReplayed
 		}
@@ -553,6 +574,7 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 			"class":      string(opErr.Class),
 		})
 		token = AttemptToken(op.StableToken)
+		tokenStart = time.Time{}
 		if err := sleep(ctx, backoff); err != nil {
 			return nil, wrapLast(ctx, err, lastErr, firstFailure)
 		}
@@ -725,6 +747,49 @@ func awaitTask(ctx context.Context, api API, taskID, lastStatus string, timing T
 			return nil, waitError(err)
 		}
 	}
+}
+
+func hasIndexedRemove(patch []any) bool {
+	for _, item := range patch {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		op, _ := m["op"].(string)
+		path, _ := m["path"].(string)
+		if !strings.EqualFold(op, "remove") {
+			continue
+		}
+		for _, seg := range strings.Split(path, "/") {
+			if isArrayIndexSegment(seg) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isArrayIndexSegment(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isConcurrentModificationEvent(event *cloudcontrol.ProgressEvent) bool {
+	if event == nil {
+		return false
+	}
+	match := func(c string) bool {
+		return strings.Contains(strings.ToLower(c), "concurrentmodification")
+	}
+	return hasErrorCode(util.ToString(event.ErrorCode), match) ||
+		hasErrorCode(util.ToString(event.StatusMessage), match)
 }
 
 func sleep(ctx context.Context, d time.Duration) error {

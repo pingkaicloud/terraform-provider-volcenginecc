@@ -15,6 +15,7 @@ import (
 	"github.com/volcengine/volcengine-go-sdk/volcengine/volcengineerr"
 
 	"github.com/volcengine/terraform-provider-volcenginecc/internal/cloudcontrol"
+	"github.com/volcengine/terraform-provider-volcenginecc/internal/util"
 )
 
 // FailureClass describes how the executor should treat a FAILED verdict.
@@ -278,6 +279,7 @@ func isErrorCodeToken(s string) bool {
 // StatusMessage, e.g. "InvalidRequest: InvalidEndpointService.InvalidLock: ...".
 var retryableMarkers = []string{
 	"invalidlock",
+	"concurrentmodification",
 	"resourceconflict",
 	".conflict",
 	"conflict.",
@@ -311,10 +313,22 @@ func classifyFailure(event *cloudcontrol.ProgressEvent) FailureClass {
 	if isTerminalConflictEvent(event) {
 		return FailureTerminal
 	}
-	if event.ErrorCode != nil && isRetryableCode(*event.ErrorCode) {
+
+	code, message := util.ToString(event.ErrorCode), util.ToString(event.StatusMessage)
+	if isRetryableCode(code) || isRetryableCode(message) {
 		return FailureRetryable
 	}
-	if event.StatusMessage != nil && isRetryableCode(*event.StatusMessage) {
+	// Bare HandlerInternalFailure (without a more specific non-retryable error
+	// code such as permission, validation, or quota) is a transient handler error.
+	var handlerFailure bool
+	for _, c := range append(extractErrorCodes(code), extractErrorCodes(message)...) {
+		if strings.EqualFold(c, "HandlerInternalFailure") {
+			handlerFailure = true
+		} else {
+			return FailureTerminal
+		}
+	}
+	if handlerFailure {
 		return FailureRetryable
 	}
 	return FailureTerminal
@@ -391,7 +405,7 @@ func isRetryableCode(text string) bool {
 	return false
 }
 
-// isReplay reports whether a FAILED event predates the attempt that received
+// isReplay reports whether an event predates the attempt that received
 // it, i.e. Cloud Control replayed an earlier task for a reused client token.
 // A zero EventTime cannot be judged and is treated as fresh.
 func isReplay(eventTime, attemptStart time.Time, skew time.Duration) bool {

@@ -478,7 +478,10 @@ func (r *genericResource) ModifyPlan(ctx context.Context, request resource.Modif
 			response.Diagnostics.AddError("Unable to normalize TOS Bucket policy plan", err.Error())
 			return
 		}
-		normalized, err = normalizeTOSBucketLifecyclePlan(request.State.Raw, normalized)
+		normalized, err = restoreTOSBucketLifecycleConfig(request.Config.Raw, normalized)
+		if err == nil {
+			normalized, err = normalizeTOSBucketLifecyclePlan(request.State.Raw, normalized)
+		}
 		if err != nil {
 			response.Diagnostics.AddError("Unable to normalize TOS Bucket lifecycle plan", err.Error())
 			return
@@ -821,8 +824,8 @@ func (r *genericResource) Update(ctx context.Context, request resource.UpdateReq
 		return
 	}
 
-	//for update set ,get new resource
-	description, err := r.describeWithSysTag(ctx, r.provider.CloudControlAPIClient(ctx), id)
+	// Build indexed patches against the live set order, including system tags.
+	description, err := r.describeWithSysTag(ctx, cloudControlClient, id)
 
 	if tfresource.NotFound(err) {
 		response.Diagnostics.Append(ResourceNotFoundAfterWriteDiag(err))
@@ -851,85 +854,12 @@ func (r *genericResource) Update(ctx context.Context, request resource.UpdateReq
 		return
 	}
 
-	currentDesiredState, err = translateForUpdate(currentDesiredState, id, r.tfSchema.Attributes, r.ccToTfNameMap)
-	plannedDesiredState, err = translateForUpdate(plannedDesiredState, id, r.tfSchema.Attributes, r.ccToTfNameMap)
-	//plannedDesiredState中补全sys: volc: tag处理，保证patchDocument与CCAPI计算一致
-	plannedDesiredState, err = MergeSystemTags(currentDesiredState, plannedDesiredState)
+	currentDesiredState, plannedDesiredState, err = r.normalizeUpdateStates(id, currentDesiredState, plannedDesiredState)
 	if err != nil {
-		response.Diagnostics.AddError(
-			"Creation Of JSON Patch Unsuccessful",
-			fmt.Sprintf("Unable to create a JSON Patch for resource update. This is typically an error with the Terraform provider implementation. Original Error: %s", err.Error()),
-		)
-
+		response.Diagnostics.AddError("Creation Of JSON Patch Unsuccessful", err.Error())
 		return
 	}
-	if r.ccTypeName == volcengineVKENodePoolType {
-		currentDesiredState, plannedDesiredState, _, err = suppressVKENodePoolDesiredReplicas(currentDesiredState, plannedDesiredState)
-		if err != nil {
-			response.Diagnostics.AddError(
-				"Creation Of JSON Patch Unsuccessful",
-				fmt.Sprintf("Unable to normalize the NodePool update before creating a JSON Patch. Original Error: %s", err.Error()),
-			)
-			return
-		}
-		currentDesiredState, plannedDesiredState, _, err = suppressVKENodePoolInjectedSecurityGroups(currentDesiredState, plannedDesiredState)
-		if err != nil {
-			response.Diagnostics.AddError(
-				"Creation Of JSON Patch Unsuccessful",
-				fmt.Sprintf("Unable to normalize the NodePool security groups before creating a JSON Patch. Original Error: %s", err.Error()),
-			)
-			return
-		}
-	}
-	if r.ccTypeName == volcengineTOSBucketType {
-		currentDesiredState, plannedDesiredState, _, err = suppressTOSBucketInjectedPolicy(currentDesiredState, plannedDesiredState)
-		if err != nil {
-			response.Diagnostics.AddError(
-				"Creation Of JSON Patch Unsuccessful",
-				fmt.Sprintf("Unable to normalize the TOS Bucket policy before creating a JSON Patch. Original Error: %s", err.Error()),
-			)
-			return
-		}
-		currentDesiredState, plannedDesiredState, _, err = suppressTOSBucketEmptyLifecyclePrefix(currentDesiredState, plannedDesiredState)
-		if err != nil {
-			response.Diagnostics.AddError(
-				"Creation Of JSON Patch Unsuccessful",
-				fmt.Sprintf("Unable to normalize the TOS Bucket lifecycle before creating a JSON Patch. Original Error: %s", err.Error()),
-			)
-			return
-		}
-		currentDesiredState, plannedDesiredState, _, err = suppressTOSBucketInjectedACL(currentDesiredState, plannedDesiredState)
-		if err != nil {
-			response.Diagnostics.AddError(
-				"Creation Of JSON Patch Unsuccessful",
-				fmt.Sprintf("Unable to normalize the TOS Bucket ACL before creating a JSON Patch. Original Error: %s", err.Error()),
-			)
-			return
-		}
-	}
-	if r.ccTypeName == volcenginePrivateLinkEndpointServiceType {
-		currentDesiredState, plannedDesiredState, _, err = suppressPrivateLinkEndpointServiceZoneIDs(currentDesiredState, plannedDesiredState)
-		if err != nil {
-			response.Diagnostics.AddError(
-				"Creation Of JSON Patch Unsuccessful",
-				fmt.Sprintf("Unable to normalize the EndpointService zone IDs before creating a JSON Patch. Original Error: %s", err.Error()),
-			)
-			return
-		}
-	}
-	if len(r.collectionIdentities) > 0 {
-		// CCAPI must sort the resource document used as the JSON Patch base by
-		// the same identity order before applying these index-based operations.
-		currentDesiredState, plannedDesiredState, err = canonicalizeIdentityCollections(currentDesiredState, plannedDesiredState, r.collectionIdentities)
-		if err != nil {
-			response.Diagnostics.AddError(
-				"Unable to canonicalize unordered collection update",
-				fmt.Sprintf("Unable to sort Cloud Control API current and planned states by collection identity before JSON Patch generation. Original Error: %s", err.Error()),
-			)
 
-			return
-		}
-	}
 	patchDocument, err := patchDocument(currentDesiredState, plannedDesiredState)
 
 	if err != nil {
@@ -954,15 +884,30 @@ func (r *genericResource) Update(ctx context.Context, request resource.UpdateReq
 		r.finalizeUpdateState(ctx, id, copyPlan, response)
 		return
 	}
-	if _, err := tfcloudcontrol.Run(ctx, cloudControlClient, tfcloudcontrol.Operation{
+	tokenCurrent, err := r.stripComputedOnlyFields(currentDesiredState)
+	if err != nil {
+		response.Diagnostics.AddError("Creation Of JSON Patch Unsuccessful", err.Error())
+		return
+	}
+	tokenPlanned, err := r.stripComputedOnlyFields(plannedDesiredState)
+	if err != nil {
+		response.Diagnostics.AddError("Creation Of JSON Patch Unsuccessful", err.Error())
+		return
+	}
+	op := tfcloudcontrol.Operation{
 		Kind:          tfcloudcontrol.OperationUpdate,
 		TypeName:      r.ccTypeName,
 		Region:        r.provider.Region(ctx),
 		Identifier:    id,
 		PatchDocument: PatchDocumentArray,
-		StableToken:   tfcloudcontrol.UpdateOperationToken(r.ccTypeName, id, patchDocument),
+		StableToken:   tfcloudcontrol.UpdateOperationToken(r.ccTypeName, id, tokenCurrent, tokenPlanned),
 		Timeout:       r.updateTimeout,
-	}); err != nil {
+	}
+	res, err := tfcloudcontrol.Run(ctx, cloudControlClient, op)
+	if err == nil && res.Replayed {
+		err = r.handleReplayedUpdate(ctx, cloudControlClient, op, currentDesiredState, plannedDesiredState)
+	}
+	if err != nil {
 		if tfresource.NotFound(err) {
 			response.Diagnostics.Append(ResourceNotFoundAfterWriteDiag(err))
 			return
@@ -996,6 +941,250 @@ func (r *genericResource) Update(ctx context.Context, request resource.UpdateReq
 	//}
 
 	r.finalizeUpdateState(ctx, id, copyPlan, response)
+}
+
+// Use the same normalization for patch generation and replay verification.
+func (r *genericResource) normalizeUpdateStates(id, current, planned string) (string, string, error) {
+	current, err := translateForUpdate(current, id, r.tfSchema.Attributes, r.ccToTfNameMap)
+	if err != nil {
+		return "", "", fmt.Errorf("translating current state: %w", err)
+	}
+	planned, err = translateForUpdate(planned, id, r.tfSchema.Attributes, r.ccToTfNameMap)
+	if err != nil {
+		return "", "", fmt.Errorf("translating planned state: %w", err)
+	}
+	planned, err = MergeSystemTags(current, planned)
+	if err != nil {
+		return "", "", err
+	}
+
+	switch r.ccTypeName {
+	case volcengineVKENodePoolType:
+		current, planned, _, err = suppressVKENodePoolDesiredReplicas(current, planned)
+		if err != nil {
+			return "", "", fmt.Errorf("normalizing NodePool desired replicas: %w", err)
+		}
+		current, planned, _, err = suppressVKENodePoolInjectedSecurityGroups(current, planned)
+	case volcengineTOSBucketType:
+		current, planned, _, err = suppressTOSBucketInjectedPolicy(current, planned)
+		if err != nil {
+			return "", "", fmt.Errorf("normalizing TOS Bucket policy: %w", err)
+		}
+		current, planned, _, err = suppressTOSBucketEmptyLifecyclePrefix(current, planned)
+		if err != nil {
+			return "", "", fmt.Errorf("normalizing TOS Bucket lifecycle: %w", err)
+		}
+		current, planned, _, err = suppressTOSBucketInjectedACL(current, planned)
+	case volcenginePrivateLinkEndpointServiceType:
+		current, planned, _, err = suppressPrivateLinkEndpointServiceZoneIDs(current, planned)
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("normalizing %s update: %w", r.ccTypeName, err)
+	}
+	if len(r.collectionIdentities) > 0 {
+		// CCAPI must use the same identity order for index-based patches.
+		return canonicalizeIdentityCollections(current, planned, r.collectionIdentities)
+	}
+	return current, planned, nil
+}
+
+// A lost response can replay a successful indexed remove. Only reapply the
+// patch if a fresh read confirms that the original baseline still holds.
+func (r *genericResource) handleReplayedUpdate(ctx context.Context, client *cloudcontrol.CloudControl, op tfcloudcontrol.Operation, current, planned string) error {
+	description, err := r.describeWithSysTag(ctx, client, op.Identifier)
+	if err != nil {
+		return fmt.Errorf("checking replayed update with GetResource: %w", err)
+	}
+	if description == nil || description.ResourceDescription == nil {
+		return fmt.Errorf("checking replayed update with GetResource: empty response for %s %q", op.TypeName, op.Identifier)
+	}
+	remote, err := r.normalizeCloudControlProperties(util.ToString(description.ResourceDescription.Properties))
+	if err != nil {
+		return err
+	}
+	projected, err := projectUpdateComparisonState(remote, current, planned)
+	if err != nil {
+		return err
+	}
+	remote, target, err := r.normalizeUpdateStates(op.Identifier, projected, planned)
+	if err != nil {
+		return err
+	}
+	cmpRemote, err := r.stripReplayComparisonFields(remote)
+	if err != nil {
+		return err
+	}
+	cmpTarget, err := r.stripReplayComparisonFields(target)
+	if err != nil {
+		return err
+	}
+	cmpCurrent, err := r.stripReplayComparisonFields(current)
+	if err != nil {
+		return err
+	}
+	if cmpRemote == cmpTarget {
+		return nil
+	}
+	if cmpRemote != cmpCurrent {
+		return fmt.Errorf("replayed update for %s %q found live state different from both the baseline and the plan. Refresh state and replan before retrying", op.TypeName, op.Identifier)
+	}
+
+	op.StableToken = tfcloudcontrol.AttemptToken(op.StableToken)
+	_, err = tfcloudcontrol.Run(ctx, client, op)
+	return err
+}
+
+// Strip schema-declared read-only (Computed && !Optional && !Required)
+// attributes recursively so volatile fields (e.g. UpdateTime, nested status)
+// do not churn update tokens or cause false drift during replay verification.
+func (r *genericResource) stripComputedOnlyFields(doc string) (string, error) {
+	if len(r.tfSchema.Attributes) == 0 || len(r.ccToTfNameMap) == 0 {
+		return doc, nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(doc), &m); err != nil {
+		return "", err
+	}
+	if !stripComputedOnlyFromMap(m, r.tfSchema.Attributes, r.ccToTfNameMap) {
+		return doc, nil
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// Strip both read-only and write-only attributes for live GetResource replay
+// comparison (GetResource never returns write-only properties).
+func (r *genericResource) stripReplayComparisonFields(doc string) (string, error) {
+	stripped, err := r.stripComputedOnlyFields(doc)
+	if err != nil || len(r.writeOnlyPropertyPaths) == 0 {
+		return stripped, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(stripped), &m); err != nil {
+		return "", err
+	}
+	for _, p := range r.writeOnlyPropertyPaths {
+		trimmed := strings.TrimPrefix(strings.TrimPrefix(p, "/properties/"), "/")
+		if trimmed != "" {
+			deletePropertyPath(m, strings.Split(trimmed, "/"))
+		}
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func stripComputedOnlyFromMap(m map[string]any, attrs map[string]schema.Attribute, ccToTf map[string]string) bool {
+	changed := false
+	for ccKey, val := range m {
+		tfName, ok := ccToTf[ccKey]
+		if !ok {
+			continue
+		}
+		attr := attrs[tfName]
+		if attr == nil {
+			continue
+		}
+		if attr.IsComputed() && !attr.IsOptional() && !attr.IsRequired() {
+			delete(m, ccKey)
+			changed = true
+			continue
+		}
+		switch a := attr.(type) {
+		case schema.SingleNestedAttribute:
+			if sub, ok := val.(map[string]any); ok && stripComputedOnlyFromMap(sub, a.Attributes, ccToTf) {
+				changed = true
+			}
+		case schema.ListNestedAttribute:
+			if stripComputedOnlyFromSlice(val, a.NestedObject.Attributes, ccToTf) {
+				changed = true
+			}
+		case schema.SetNestedAttribute:
+			if stripComputedOnlyFromSlice(val, a.NestedObject.Attributes, ccToTf) {
+				changed = true
+			}
+		case schema.MapNestedAttribute:
+			if subMap, ok := val.(map[string]any); ok {
+				for _, elem := range subMap {
+					if sub, ok := elem.(map[string]any); ok && stripComputedOnlyFromMap(sub, a.NestedObject.Attributes, ccToTf) {
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	return changed
+}
+
+func stripComputedOnlyFromSlice(val any, attrs map[string]schema.Attribute, ccToTf map[string]string) bool {
+	list, ok := val.([]any)
+	if !ok {
+		return false
+	}
+	changed := false
+	for _, elem := range list {
+		if sub, ok := elem.(map[string]any); ok && stripComputedOnlyFromMap(sub, attrs, ccToTf) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func deletePropertyPath(node any, parts []string) {
+	if len(parts) == 0 || node == nil {
+		return
+	}
+	if parts[0] == "*" {
+		if list, ok := node.([]any); ok {
+			for _, elem := range list {
+				deletePropertyPath(elem, parts[1:])
+			}
+		}
+		return
+	}
+	m, ok := node.(map[string]any)
+	if !ok {
+		return
+	}
+	if len(parts) == 1 {
+		delete(m, parts[0])
+		return
+	}
+	deletePropertyPath(m[parts[0]], parts[1:])
+}
+
+// Keep only keys present in current or planned so read-only cloud properties
+// returned by GetResource (e.g. CreationDate, endpoints) do not cause false
+// drift when comparing against normalized update documents.
+func projectUpdateComparisonState(remote, current, planned string) (string, error) {
+	var remoteDoc, currentDoc, plannedDoc map[string]any
+	if err := json.Unmarshal([]byte(remote), &remoteDoc); err != nil {
+		return "", err
+	}
+	if err := json.Unmarshal([]byte(current), &currentDoc); err != nil {
+		return "", err
+	}
+	if err := json.Unmarshal([]byte(planned), &plannedDoc); err != nil {
+		return "", err
+	}
+	projected := make(map[string]any, len(currentDoc))
+	for k, v := range remoteDoc {
+		if _, inCurrent := currentDoc[k]; inCurrent {
+			projected[k] = v
+		} else if _, inPlanned := plannedDoc[k]; inPlanned {
+			projected[k] = v
+		}
+	}
+	b, err := json.Marshal(projected)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 func (r *genericResource) finalizeUpdateState(ctx context.Context, id string, copyPlan tftypes.Value, response *resource.UpdateResponse) {

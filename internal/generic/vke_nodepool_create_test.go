@@ -561,7 +561,7 @@ func TestCreateVKENodePoolRealSDKFullHandlerFailedFormat(t *testing.T) {
 				},
 			})
 
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ccClient := newLocalCloudControlClient(t, func(w http.ResponseWriter, r *http.Request) {
 				action := r.URL.Query().Get("Action")
 				var body map[string]any
 				_ = json.NewDecoder(r.Body).Decode(&body)
@@ -637,12 +637,7 @@ func TestCreateVKENodePoolRealSDKFullHandlerFailedFormat(t *testing.T) {
 				default:
 					w.WriteHeader(http.StatusBadRequest)
 				}
-			}))
-			defer srv.Close()
-
-			// Exercise the real volcengine-go-sdk client and unmarshaler against the
-			// local httptest server while bypassing any ambient HTTP_PROXY env var.
-			ccClient := newLocalCloudControlClient(t, srv)
+			})
 
 			stable := tfcloudcontrol.CreateOperationToken(volcengineVKENodePoolType, "uid-real-sdk-"+name)
 			_, err := createVKENodePoolWithConflictDiagnostic(context.Background(), ccClient, sampleNodePoolCreateOp(stable))
@@ -685,14 +680,17 @@ func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
 
-func newLocalCloudControlClient(t *testing.T, srv *httptest.Server) *cloudcontrol.CloudControl {
+// Exercise the SDK request and response handlers without opening a TCP port.
+func newLocalCloudControlClient(t *testing.T, handler http.HandlerFunc) *cloudcontrol.CloudControl {
 	t.Helper()
-	transport := srv.Client().Transport
 	httpClient := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		return transport.RoundTrip(req)
+		defer req.Body.Close()
+		recorder := httptest.NewRecorder()
+		handler(recorder, req)
+		return recorder.Result(), nil
 	})}
 	cfg := volcengine.NewConfig().
-		WithEndpoint(strings.TrimPrefix(srv.URL, "http://")).
+		WithEndpoint("cloudcontrol.test").
 		WithRegion("cn-beijing").
 		WithDisableSSL(true).
 		WithHTTPClient(httpClient).
@@ -759,7 +757,7 @@ func TestCloudControlRealSDKNotFoundDiagnosticSanitizesTrailingDetails(t *testin
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			var updateCalls, getTaskCalls int
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ccClient := newLocalCloudControlClient(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				meta := map[string]any{"RequestId": "req-notfound-404"}
 				var result any
@@ -796,17 +794,15 @@ func TestCloudControlRealSDKNotFoundDiagnosticSanitizesTrailingDetails(t *testin
 					"ResponseMetadata": meta,
 					"Result":           result,
 				})
-			}))
-			defer srv.Close()
+			})
 
-			ccClient := newLocalCloudControlClient(t, srv)
 			_, err := tfcloudcontrol.Run(context.Background(), ccClient, tfcloudcontrol.Operation{
 				Kind:          tfcloudcontrol.OperationUpdate,
 				TypeName:      volcengineVKENodePoolType,
 				Region:        "cn-beijing",
 				Identifier:    "cd-1|pd-missing",
 				PatchDocument: []any{map[string]any{"op": "replace", "path": "/Name", "value": "pool-a"}},
-				StableToken:   tfcloudcontrol.UpdateOperationToken(volcengineVKENodePoolType, "cd-1|pd-missing", "[]"),
+				StableToken:   tfcloudcontrol.UpdateOperationToken(volcengineVKENodePoolType, "cd-1|pd-missing", `{"Name":"old"}`, `{"Name":"pool-a"}`),
 				Timing:        fastNodePoolTiming(),
 			})
 			if !tfresource.NotFound(err) {
