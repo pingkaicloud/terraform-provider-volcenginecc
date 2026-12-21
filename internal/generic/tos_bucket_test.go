@@ -1,10 +1,13 @@
 package generic
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
@@ -65,6 +68,63 @@ func TestNormalizeTOSBucketPolicyPlanKeepsRealChange(t *testing.T) {
 	}
 	if !normalized.Equal(planned) {
 		t.Fatal("real policy change must keep the planned value")
+	}
+}
+
+func TestTOSBucketModifyPlanLifecycleConfig(t *testing.T) {
+	t.Parallel()
+
+	typ := tosBucketLifecycleComputedTestType()
+	rule := typ.AttributeTypes[tosBucketLifecycleAttr].(tftypes.Set).ElementType.(tftypes.Object)
+	rule.AttributeTypes["tags"] = tftypes.Set{ElementType: tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"key": tftypes.String, "value": tftypes.String,
+	}}}
+	bucket := func(rules string) tftypes.Value {
+		t.Helper()
+		value, err := tftypes.ValueFromJSON([]byte(`{"lifecycle_config":`+rules+`}`), typ)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	prior := bucket(`[
+		{"lifecycle_rule_id":"a","tags":[{"key":"env","value":"dev"}]},
+		{"lifecycle_rule_id":"b","expiration":{"days":7}},
+		{"lifecycle_rule_id":"c"}
+	]`)
+	config := bucket(`[{"lifecycle_rule_id":"c"},{"lifecycle_rule_id":"a"}]`)
+	// Attribute modifiers have already copied fields from the old set indexes.
+	plan := bucket(`[
+		{"lifecycle_rule_id":"c","tags":[{"key":"env","value":"dev"}]},
+		{"lifecycle_rule_id":"a","expiration":{"days":7}}
+	]`)
+	destroy := tftypes.NewValue(typ, nil)
+	partial := tftypes.NewValue(typ, map[string]tftypes.Value{
+		tosBucketLifecycleAttr: tftypes.NewValue(typ.AttributeTypes[tosBucketLifecycleAttr], []tftypes.Value{
+			tftypes.NewValue(rule, tftypes.UnknownValue),
+		}),
+	})
+	for _, tc := range []struct {
+		name               string
+		config, plan, want tftypes.Value
+	}{
+		{"reduced and reordered", config, plan, config},
+		{"omitted", bucket("null"), plan, plan},
+		{"unknown rule", partial, plan, plan},
+		{"destroy", config, destroy, destroy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := genericResource{ccTypeName: volcengineTOSBucketType}
+			var resp resource.ModifyPlanResponse
+			r.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+				State:  tfsdk.State{Raw: prior},
+				Config: tfsdk.Config{Raw: tc.config},
+				Plan:   tfsdk.Plan{Raw: tc.plan},
+			}, &resp)
+			if resp.Diagnostics.HasError() || !resp.Plan.Raw.Equal(tc.want) {
+				t.Fatalf("unexpected lifecycle plan, diagnostics = %v", resp.Diagnostics)
+			}
+		})
 	}
 }
 
@@ -151,6 +211,23 @@ func TestNormalizeTOSBucketLifecyclePlanKeepsRealChange(t *testing.T) {
 	}
 	if !normalized.Equal(planned) {
 		t.Fatal("a real lifecycle status change must keep the planned value")
+	}
+}
+
+func TestTOSBucketPolicyRemoval(t *testing.T) {
+	t.Parallel()
+
+	current := `{"Policy":` + jsonQuote(tosTestCurrentPolicy) + `}`
+	current, planned, _, err := suppressTOSBucketInjectedPolicy(current, `{}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch, err := patchDocument(current, planned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if patch != `[{"op":"remove","path":"/Policy"}]` {
+		t.Fatal("omitting policy must emit a single remove operation on /Policy")
 	}
 }
 

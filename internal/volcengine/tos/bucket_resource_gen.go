@@ -1146,10 +1146,6 @@ func bucketResource(ctx context.Context) (resource.Resource, error) {
 		"policy": schema.StringAttribute{ /*START ATTRIBUTE*/
 			Description: "String in JSON format containing bucket policy information. The total size of all bucket policy JSONs for a single bucket must not exceed 20KB",
 			Optional:    true,
-			Computed:    true,
-			PlanModifiers: []planmodifier.String{ /*START PLAN MODIFIERS*/
-				stringplanmodifier.UseStateForUnknown(),
-			}, /*END PLAN MODIFIERS*/
 		}, /*END ATTRIBUTE*/
 		// Property: ProjectName
 		// Cloud Control resource type schema:

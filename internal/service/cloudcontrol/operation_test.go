@@ -534,11 +534,53 @@ func TestRunCreateFailedWithIdentifierDoesNotResubmit(t *testing.T) {
 	}
 }
 
+func TestRunSuccessReplay(t *testing.T) {
+	t.Parallel()
+	old := time.Now().Add(-time.Hour)
+	for _, tc := range []struct {
+		name     string
+		kind     OperationKind
+		when     time.Time
+		poll     bool
+		replayed bool
+	}{
+		{"old update", OperationUpdate, old, false, true},
+		{"fresh update", OperationUpdate, time.Now(), false, false},
+		{"polled update", OperationUpdate, old, true, false},
+		{"old create", OperationCreate, old, false, false},
+		{"old delete", OperationDelete, old, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeCC()
+			success := event(base.SUCCESS, "task", tc.when)
+			if tc.poll {
+				f.verdicts = []cloudcontrol.ProgressEvent{event(base.IN_PROGRESS, "task", old)}
+				f.tasks["task"] = []cloudcontrol.ProgressEvent{success}
+			} else {
+				f.verdicts = []cloudcontrol.ProgressEvent{success}
+			}
+			res, err := Run(context.Background(), f, Operation{
+				Kind:        tc.kind,
+				TypeName:    testType,
+				Identifier:  testID,
+				TargetState: &map[string]any{},
+				StableToken: "stable",
+				Timing:      fastTiming(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Replayed != tc.replayed || f.submits != 1 {
+				t.Fatalf("Replayed = %t, submits = %d, want %t and 1", res.Replayed, f.submits, tc.replayed)
+			}
+		})
+	}
+}
+
 func TestRunUpdateReplayedConflictRetries(t *testing.T) {
 	t.Parallel()
 	f := newFakeCC()
-	patch := `[{"op":"replace","path":"/Description","value":"x"}]`
-	stable := UpdateOperationToken(testType, testID, patch)
+	stable := UpdateOperationToken(testType, testID, `{"Description":"old"}`, `{"Description":"x"}`)
 	f.byToken[stable] = failed("task-old", "ResourceConflict", "ResourceConflict", time.Now().Add(-time.Hour))
 	f.verdicts = []cloudcontrol.ProgressEvent{event(base.SUCCESS, "task-new", time.Now())}
 
@@ -568,7 +610,7 @@ func TestRunUpdateNotFoundSurfaces(t *testing.T) {
 		TypeName:      testType,
 		Identifier:    testID,
 		PatchDocument: []any{},
-		StableToken:   UpdateOperationToken(testType, testID, "[]"),
+		StableToken:   UpdateOperationToken(testType, testID, "{}", "{}"),
 		Timing:        fastTiming(),
 	})
 	if !tfresource.NotFound(err) {
@@ -659,13 +701,25 @@ func TestClassifyFailure(t *testing.T) {
 		"transient conflict with alreadyexists single":    {failed("t", "ResourceConflict", "ResourceConflict: Conflict.InvalidState: alreadyexists", now), FailureRetryable},
 		"transient conflict mentioning failed wrapper":    {failed("t", "ResourceConflict", "ResourceConflict: Conflict.InvalidState: note says Handler returned status FAILED: alreadyexists", now), FailureRetryable},
 		"transient conflict with detail line marker":      {failed("t", "ResourceConflict", "ResourceConflict: Conflict.InvalidState: updating\nrequest_detail=fake (HandlerErrorCode: Duplicate)", now), FailureRetryable},
-		"flow limit":        {failed("t", "AccountFlowLimitExceeded", "", now), FailureRetryable},
-		"internal error":    {failed("t", "InternalError", "", now), FailureRetryable},
-		"access denied":     {failed("t", "AccessDenied", "AccessDenied", now), FailureTerminal},
-		"invalid parameter": {failed("t", "InvalidParameter", "InvalidParameter: bad", now), FailureTerminal},
-		"quota":             {failed("t", "QuotaExceed.EndpointEachVpc", "", now), FailureTerminal},
-		"not found":         {failed("t", "InvalidVpc.NotFound", "", now), FailureNotFound},
-		"empty":             {event(base.FAILED, "t", now), FailureTerminal},
+		"flow limit":                         {failed("t", "AccountFlowLimitExceeded", "", now), FailureRetryable},
+		"internal error":                     {failed("t", "InternalError", "", now), FailureRetryable},
+		"concurrent modification":            {failed("t", "ConcurrentModification", "", now), FailureRetryable},
+		"concurrent modification in message": {failed("t", "InvalidRequest", "ConcurrentModification: busy", now), FailureRetryable},
+		"handler failure":                    {failed("t", "HandlerInternalFailure", "handler failed", now), FailureRetryable},
+		"handler marker":                     {failed("t", "", "handler failed (HandlerErrorCode: HandlerInternalFailure)", now), FailureRetryable},
+		"handler wrapping retryable":         {failed("t", "HandlerInternalFailure", "InvalidRequest: Throttling: rate limited", now), FailureRetryable},
+		"handler name conflict":              {failed("t", "HandlerInternalFailure", "Conflict.Name: in use", now), FailureTerminal},
+		"handler already exists":             {failed("t", "HandlerInternalFailure", "AlreadyExists", now), FailureTerminal},
+		"handler duplicate":                  {failed("t", "HandlerInternalFailure", "Duplicate: in use", now), FailureTerminal},
+		"handler access denied":              {failed("t", "AccessDenied", "handler failed (HandlerErrorCode: HandlerInternalFailure)", now), FailureTerminal},
+		"handler validation":                 {failed("t", "HandlerInternalFailure", "InvalidParameter: bad input", now), FailureTerminal},
+		"handler quota":                      {failed("t", "HandlerInternalFailure", "Handler returned status FAILED: QuotaExceed.EndpointEachVpc: limit reached", now), FailureTerminal},
+		"general service exception":          {failed("t", "GeneralServiceException", "", now), FailureTerminal},
+		"access denied":                      {failed("t", "AccessDenied", "AccessDenied", now), FailureTerminal},
+		"invalid parameter":                  {failed("t", "InvalidParameter", "InvalidParameter: bad", now), FailureTerminal},
+		"quota":                              {failed("t", "QuotaExceed.EndpointEachVpc", "", now), FailureTerminal},
+		"not found":                          {failed("t", "InvalidVpc.NotFound", "", now), FailureNotFound},
+		"empty":                              {event(base.FAILED, "t", now), FailureTerminal},
 	}
 	for name, c := range cases {
 		if got := classifyFailure(&c.ev); got != c.want {
@@ -698,9 +752,8 @@ func TestAttemptTokenIsUniqueAnd32Chars(t *testing.T) {
 	if a == b || a == stable {
 		t.Fatalf("attempt tokens must differ from each other and from the stable token")
 	}
-	if UpdateOperationToken(testType, testID, "p") != OperationToken("update", testType, testID, "p") ||
-		DeleteOperationToken(testType, testID) != OperationToken("delete", testType, testID, "") {
-		t.Fatal("stable token helpers must match the historical OperationToken algorithm")
+	if DeleteOperationToken(testType, testID) != OperationToken("delete", testType, testID, "") {
+		t.Fatal("delete token must match the historical OperationToken algorithm")
 	}
 }
 
@@ -811,10 +864,10 @@ func TestIsNameConflictError(t *testing.T) {
 
 func TestRunFinalNotFoundPreservesPriorFailure(t *testing.T) {
 	t.Parallel()
+	stable := UpdateOperationToken(testType, testID, `{"Description":"old"}`, `{"Description":"x"}`)
+
 	t.Run("async ProgressEvent NotFound", func(t *testing.T) {
 		f := newFakeCC()
-		patch := `[{"op":"replace","path":"/Description","value":"x"}]`
-		stable := UpdateOperationToken(testType, testID, patch)
 		f.verdicts = []cloudcontrol.ProgressEvent{
 			failed("task-lock", "InvalidRequest", "InvalidRequest: InvalidEndpointService.InvalidLock: locked", time.Now()),
 			failed("task-nf", "InvalidEndpointService.NotFound", "resource was deleted", time.Now()),
@@ -843,8 +896,6 @@ func TestRunFinalNotFoundPreservesPriorFailure(t *testing.T) {
 
 	t.Run("sync submit NotFound", func(t *testing.T) {
 		f := newFakeCC()
-		patch := `[{"op":"replace","path":"/Description","value":"x"}]`
-		stable := UpdateOperationToken(testType, testID, patch)
 		f.verdicts = []cloudcontrol.ProgressEvent{
 			failed("task-lock", "InvalidRequest", "InvalidRequest: InvalidEndpointService.InvalidLock: locked", time.Now()),
 		}
@@ -934,8 +985,6 @@ func TestRunFinalNotFoundPreservesPriorFailure(t *testing.T) {
 
 	t.Run("explicit NotFoundError Message takes precedence over internal LastError", func(t *testing.T) {
 		f := newFakeCC()
-		patch := `[{"op":"replace","path":"/Description","value":"x"}]`
-		stable := UpdateOperationToken(testType, testID, patch)
 		f.submitErrs = []error{
 			&tfresource.NotFoundError{
 				Message:   "missing required cluster",
@@ -991,8 +1040,6 @@ func TestRunFinalNotFoundPreservesPriorFailure(t *testing.T) {
 
 	t.Run("multiline NotFound keeps first reason line even if request_detail repeats HandlerErrorCode", func(t *testing.T) {
 		f := newFakeCC()
-		patch := `[{"op":"replace","path":"/Description","value":"x"}]`
-		stable := UpdateOperationToken(testType, testID, patch)
 		f.submitErrs = []error{
 			volcengineerr.NewRequestFailure(
 				volcengineerr.New("NotFound", "missing required cluster\nrequest_detail=secret-payload (HandlerErrorCode: NotFound)", nil),
@@ -1023,8 +1070,6 @@ func TestRunFinalNotFoundPreservesPriorFailure(t *testing.T) {
 
 	t.Run("prior failure before NotFound sanitizes trailing request_detail lines", func(t *testing.T) {
 		f := newFakeCC()
-		patch := `[{"op":"replace","path":"/Description","value":"x"}]`
-		stable := UpdateOperationToken(testType, testID, patch)
 		f.verdicts = []cloudcontrol.ProgressEvent{
 			failed("task-lock", "InvalidRequest", "InvalidRequest: InvalidEndpointService.InvalidLock: locked\nrequest_detail=PRIOR_SECRET_PAYLOAD", time.Now()),
 		}
@@ -1068,8 +1113,6 @@ func TestRunFinalNotFoundPreservesPriorFailure(t *testing.T) {
 
 	t.Run("sync HTTP 404 SDK NotFound drops trailing request_detail line and preserves code and request_id", func(t *testing.T) {
 		f := newFakeCC()
-		patch := `[{"op":"replace","path":"/Description","value":"x"}]`
-		stable := UpdateOperationToken(testType, testID, patch)
 		f.submitErrs = []error{
 			volcengineerr.NewRequestFailure(
 				volcengineerr.New("NotFound", "missing required cluster (HandlerErrorCode: NotFound)\nrequest_detail=SECRET_PAYLOAD", nil),
@@ -1127,8 +1170,6 @@ func TestRunFinalNotFoundPreservesPriorFailure(t *testing.T) {
 
 	t.Run("async ProgressEvent NotFound drops trailing request_detail line and preserves code task_id and request_id", func(t *testing.T) {
 		f := newFakeCC()
-		patch := `[{"op":"replace","path":"/Description","value":"x"}]`
-		stable := UpdateOperationToken(testType, testID, patch)
 		f.verdicts = []cloudcontrol.ProgressEvent{
 			event(base.IN_PROGRESS, "task-nf-detail", time.Now()),
 		}
@@ -1170,8 +1211,6 @@ func TestRunFinalNotFoundPreservesPriorFailure(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				f := newFakeCC()
-				patch := `[{"op":"replace","path":"/Description","value":"x"}]`
-				stable := UpdateOperationToken(testType, testID, patch)
 				msgWithPlaceholder := "couldn't find resource\nrequest_detail=SECRET_AFTER_PLACEHOLDER"
 				if tc.async {
 					f.verdicts = []cloudcontrol.ProgressEvent{event(base.IN_PROGRESS, "task-placeholder", time.Now())}

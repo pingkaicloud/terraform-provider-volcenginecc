@@ -159,8 +159,10 @@ func (e Emitter) emitAttribute(tfType string, attributeNameMap map[string]string
 		computed = true
 	}
 
-	// All Optional attributes are also Computed.
-	if optional && !computed {
+	// Keep the TOS bucket policy optional-only so omission removes /Policy.
+	bucketPolicy := !e.IsDataSource && len(path) == 1 && name == "Policy" &&
+		e.CfResource.TypeName != nil && *e.CfResource.TypeName == "Volcengine::TOS::Bucket"
+	if optional && !computed && !bucketPolicy {
 		computed = true
 	}
 

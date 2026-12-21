@@ -43,6 +43,29 @@ func TestEmitRootPropertiesSchemaUsesNonNullStateForNestedChildren(t *testing.T)
 	}
 }
 
+func TestBucketPolicyIsOptionalOnly(t *testing.T) {
+	t.Parallel()
+
+	name := "Volcengine::TOS::Bucket"
+	stringType := ccschema.Type(ccschema.PropertyTypeString)
+	var out strings.Builder
+	_, err := Emitter{
+		CfResource: &ccschema.Resource{
+			TypeName:   &name,
+			Properties: map[string]*ccschema.Property{"Policy": {Type: &stringType}},
+		},
+		Ui:     cli.NewMockUi(),
+		Writer: &out,
+	}.EmitRootPropertiesSchema("volcenginecc_tos_bucket", map[string]string{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertContains(t, out.String(), "Optional:true")
+	if strings.Contains(out.String(), "Computed:true") || strings.Contains(out.String(), "UseStateForUnknown()") {
+		t.Fatal("omitted TOS bucket policy must not inherit prior state")
+	}
+}
+
 func TestEmitRootPropertiesSchemaDataSourceOmitsPlanModifiers(t *testing.T) {
 	t.Parallel()
 

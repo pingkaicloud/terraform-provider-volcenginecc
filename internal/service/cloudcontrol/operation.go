@@ -72,7 +72,7 @@ type Timing struct {
 	// operation, counting the first stable-token submission.
 	MaxAttempts int
 	// ReplaySkew tolerates clock drift between the provider and Cloud Control
-	// when deciding whether a FAILED event is a replay of an older task.
+	// when deciding whether an event is a replay of an older task.
 	ReplaySkew time.Duration
 	// MaxTaskPollFailures is the number of consecutive GetTask transport
 	// failures tolerated before the operation gives up.
@@ -97,6 +97,7 @@ type Result struct {
 	Event    *cloudcontrol.ProgressEvent
 	TaskID   string
 	Attempts int
+	Replayed bool // A synchronous update success predates this attempt.
 }
 
 // OperationError carries the last Cloud Control verdict for a failed
@@ -489,7 +490,12 @@ func Run(ctx context.Context, api API, op Operation) (*Result, error) {
 
 		switch status {
 		case base.SUCCESS:
-			return &Result{Event: &event, TaskID: taskID, Attempts: attempt}, nil
+			return &Result{
+				Event:    &event,
+				TaskID:   taskID,
+				Attempts: attempt,
+				Replayed: op.Kind == OperationUpdate && isReplay(event.EventTime, attemptStart, timing.ReplaySkew),
+			}, nil
 		case base.IN_PROGRESS, base.PENDING:
 			if taskID == "" {
 				return nil, finalizeNonOperationError(ctx, fmt.Errorf("Cloud Control %s returned %s without a task ID (request_id=%q)", op.Kind, status, sub.requestID), firstFailure)

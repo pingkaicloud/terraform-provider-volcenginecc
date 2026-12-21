@@ -10,16 +10,16 @@ import (
 )
 
 const (
-	volcengineTOSBucketType   = "Volcengine::TOS::Bucket"
-	tosBucketPolicyAttr       = "policy"
-	tosBucketLifecycleAttr    = "lifecycle_config"
-	tosBucketACLAttr          = "acl"
-	tosIAMPrincipalPrefix     = "trn:iam::"
-	tosDefaultPolicyVersion   = "1.0"
-	tosLegacyPolicyVersion    = "1"
-	tosCCPolicyField    = "Policy"
-	tosCCLifecycleField = "Lifecycle"
-	tosCCACLField       = "ACL"
+	volcengineTOSBucketType = "Volcengine::TOS::Bucket"
+	tosBucketPolicyAttr     = "policy"
+	tosBucketLifecycleAttr  = "lifecycle_config"
+	tosBucketACLAttr        = "acl"
+	tosIAMPrincipalPrefix   = "trn:iam::"
+	tosDefaultPolicyVersion = "1.0"
+	tosLegacyPolicyVersion  = "1"
+	tosCCPolicyField        = "Policy"
+	tosCCLifecycleField     = "Lifecycle"
+	tosCCACLField           = "ACL"
 )
 
 // normalizeTOSBucketPolicyPlan copies prior policy into the plan when the only
@@ -44,6 +44,16 @@ func normalizeTOSBucketPolicyPlan(state, plan tftypes.Value) (tftypes.Value, err
 		return plan, nil
 	}
 	return setTOSBucketAttr(plan, tosBucketPolicyAttr, stateValue)
+}
+
+// Nested state modifiers can copy fields from a different rule at the same
+// set index. Prefer the configured rules once all their values are known.
+func restoreTOSBucketLifecycleConfig(config, plan tftypes.Value) (tftypes.Value, error) {
+	rules, ok := tosBucketAttr(config, tosBucketLifecycleAttr)
+	if !ok || rules.IsNull() || !rules.IsFullyKnown() {
+		return plan, nil
+	}
+	return setTOSBucketAttr(plan, tosBucketLifecycleAttr, rules)
 }
 
 // normalizeTOSBucketLifecyclePlan copies prior lifecycle rules into the plan

@@ -5,6 +5,25 @@ package cloudcontrol
 
 import "testing"
 
+func TestUpdateOperationToken(t *testing.T) {
+	t.Parallel()
+
+	// Both transitions remove /Items/0, but the item being removed differs.
+	const first = `{"Items":["a","c"]}`
+	const second = `{"Items":["b","c"]}`
+	const planned = `{"Items":["c"]}`
+	token := UpdateOperationToken(testType, testID, first, planned)
+	if token != OperationToken("update", testType, testID, first+"\x00"+planned) {
+		t.Fatal("update token must include the baseline and planned state")
+	}
+	if token != UpdateOperationToken(testType, testID, first, planned) {
+		t.Fatal("the same transition must reuse its token")
+	}
+	if token == UpdateOperationToken(testType, testID, second, planned) {
+		t.Fatal("different baselines must not share a token for the same remove patch")
+	}
+}
+
 func TestCreateOperationToken(t *testing.T) {
 	t.Parallel()
 

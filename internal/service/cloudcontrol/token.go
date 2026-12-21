@@ -22,9 +22,10 @@ func OperationToken(operation, typeName, identifier, payload string) string {
 	return hex.EncodeToString(sum[:])[:32]
 }
 
-// UpdateOperationToken is the stable token for applying patchDocument to id.
-func UpdateOperationToken(typeName, id, patchDocument string) string {
-	return OperationToken("update", typeName, id, patchDocument)
+// UpdateOperationToken identifies a state transition. The same indexed remove
+// patch can refer to different elements on different baselines.
+func UpdateOperationToken(typeName, id, currentState, plannedState string) string {
+	return OperationToken("update", typeName, id, currentState+"\x00"+plannedState)
 }
 
 // DeleteOperationToken is the stable token for deleting id.

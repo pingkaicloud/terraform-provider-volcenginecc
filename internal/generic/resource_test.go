@@ -4,11 +4,140 @@
 package generic
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/volcengine/terraform-provider-volcenginecc/internal/base"
+	"github.com/volcengine/terraform-provider-volcenginecc/internal/cloudcontrol"
+	tfcloudcontrol "github.com/volcengine/terraform-provider-volcenginecc/internal/service/cloudcontrol"
 )
+
+type updateTestProvider struct {
+	tfcloudcontrol.Provider
+	client *cloudcontrol.CloudControl
+}
+
+func (p updateTestProvider) CloudControlAPIClient(context.Context) *cloudcontrol.CloudControl {
+	return p.client
+}
+
+func (updateTestProvider) Region(context.Context) string { return "cn-beijing" }
+
+func TestUpdateReplayedSuccess(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := schema.Schema{Attributes: map[string]schema.Attribute{
+		"id":     schema.StringAttribute{Computed: true},
+		"policy": schema.StringAttribute{Optional: true},
+		"lifecycle_config": schema.SetNestedAttribute{
+			Optional: true,
+			NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
+				"lifecycle_rule_id": schema.StringAttribute{Optional: true},
+				"prefix":            schema.StringAttribute{Optional: true},
+			}},
+		},
+	}}
+	bucket := func(raw string) tftypes.Value {
+		t.Helper()
+		v, err := tftypes.ValueFromJSON([]byte(raw), s.Type().TerraformType(ctx))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	prior := bucket(`{"id":"bucket","lifecycle_config":[{"lifecycle_rule_id":"a"},{"lifecycle_rule_id":"b"}]}`)
+	plan := bucket(`{"id":"bucket","lifecycle_config":[{"lifecycle_rule_id":"b"}]}`)
+	const baseline = `{"Lifecycle":[{"LifecycleRuleId":"a"},{"LifecycleRuleId":"b"}]}`
+	const target = `{"Lifecycle":[{"LifecycleRuleId":"b"}]}`
+	stable := tfcloudcontrol.UpdateOperationToken(volcengineTOSBucketType, "bucket",
+		`{"ID":"bucket","Lifecycle":[{"LifecycleRuleId":"a"},{"LifecycleRuleId":"b"}]}`,
+		`{"ID":"bucket","Lifecycle":[{"LifecycleRuleId":"b"}]}`)
+
+	for _, tc := range []struct {
+		name, live string
+		updates    int
+		drift      bool
+	}{
+		{"baseline", baseline, 2, false},
+		{"baseline with readonly fields", `{"Lifecycle":[{"LifecycleRuleId":"a"},{"LifecycleRuleId":"b"}],"CreationDate":"2026-12-21T00:00:00Z","ExtranetEndpoint":"tos-cn-shanghai.volces.com"}`, 2, false},
+		{"already applied", target, 1, false},
+		{"already applied with readonly fields", `{"Lifecycle":[{"LifecycleRuleId":"b"}],"CreationDate":"2026-12-21T00:00:00Z","ExtranetEndpoint":"tos-cn-shanghai.volces.com"}`, 1, false},
+		{"cosmetic prefix", `{"Lifecycle":[{"Prefix":"","LifecycleRuleId":"b"}]}`, 1, false},
+		{"drift", `{"Lifecycle":[{"LifecycleRuleId":"c"}]}`, 1, true},
+		{"reordered baseline", `{"Lifecycle":[{"LifecycleRuleId":"b"},{"LifecycleRuleId":"a"}]}`, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads int
+			var tokens []string
+			client := newLocalCloudControlClient(t, func(w http.ResponseWriter, req *http.Request) {
+				var result any
+				switch req.URL.Query().Get("Action") {
+				case "GetResource":
+					reads++
+					live := baseline
+					if reads > 1 {
+						live = tc.live
+					}
+					result = map[string]any{"ResourceDescription": map[string]any{"Identifier": "bucket", "Properties": live}}
+				case "UpdateResource":
+					var input cloudcontrol.UpdateResourceInput
+					if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
+						t.Fatal(err)
+					}
+					if !reflect.DeepEqual(input.PatchDocument, []any{map[string]any{"op": "remove", "path": "/Lifecycle/0"}}) {
+						t.Fatal("expected a single remove at the first lifecycle index")
+					}
+					tokens = append(tokens, *input.ClientToken)
+					when := time.Now()
+					if len(tokens) == 1 {
+						when = when.Add(-time.Hour)
+					}
+					result = map[string]any{"OperationStatus": base.SUCCESS, "EventTime": when.UTC().Format(time.RFC3339)}
+				default:
+					t.Fatal("unexpected Cloud Control operation")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"Result": result})
+			})
+			r := genericResource{ccTypeName: volcengineTOSBucketType, tfSchema: s, provider: updateTestProvider{client: client}}
+			if err := resourceWithAttributeNameMap(map[string]string{
+				"lifecycle_config": "Lifecycle", "lifecycle_rule_id": "LifecycleRuleId", "prefix": "Prefix", "policy": "Policy",
+			})(&r); err != nil {
+				t.Fatal(err)
+			}
+			req := resource.UpdateRequest{State: tfsdk.State{Schema: s, Raw: prior}, Plan: tfsdk.Plan{Schema: s, Raw: plan}}
+			resp := resource.UpdateResponse{State: req.State}
+			r.Update(ctx, req, &resp)
+
+			if resp.Diagnostics.HasError() != tc.drift {
+				t.Fatalf("unexpected update diagnostics: %v", resp.Diagnostics)
+			}
+			if reads != 2 || len(tokens) != tc.updates {
+				t.Fatalf("reads = %d, updates = %d, want 2 and %d", reads, len(tokens), tc.updates)
+			}
+			if tokens[0] != stable || (len(tokens) == 2 && (tokens[1] == stable || len(tokens[1]) != 32)) {
+				t.Fatal("expected the stable token first and a fresh token for resubmission")
+			}
+			if tc.drift {
+				if !strings.Contains(resp.Diagnostics[0].Detail(), "replan") || !resp.State.Raw.Equal(prior) {
+					t.Fatal("drift must leave state untouched and request a new plan")
+				}
+			} else if !resp.State.Raw.Equal(plan) {
+				t.Fatal("successful update did not finalize planned state")
+			}
+		})
+	}
+}
 
 func TestPropertyPathToAttributePath(t *testing.T) {
 	testCases := []struct {

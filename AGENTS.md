@@ -63,7 +63,7 @@ Cloud Control 对相同 ClientToken 回放原 task，**包括已经 `FAILED` 的
 
 - Upjet/Crossplane 场景 Create：Upjet 将 Managed Resource 的 Kubernetes UID 作为 provider 配置 `crossplane_uid` 注入，Provider 使用 `create + TypeName + UID`（`CreateOperationToken`）。
 - 直接 Terraform 场景 Create：没有 `crossplane_uid` 时使用每次唯一的随机 token，避免相同类型相同配置的两个资源碰撞；这种模式不承诺请求结果丢失后的跨重启幂等。
-- Update：`UpdateOperationToken(TypeName, id, patchDocument)`；Delete：`DeleteOperationToken(TypeName, id)`。不要在这两条路径重新使用 Kubernetes UID。
+- Update：`UpdateOperationToken(TypeName, id, currentState, plannedState)`（含更新前基线与目标态，避免同下标 `remove` 补丁碰撞历史 `SUCCESS` 幂等缓存）；Delete：`DeleteOperationToken(TypeName, id)`。不要在这两条路径重新使用 Kubernetes UID。
 - 不要仅使用 `ClusterId`、`Type` 等业务字段作为 Create token 身份。
 - 不要把 `crossplane_uid` 写入 `desiredState`、Cloud Control `TargetState`、资源 CRD 或云资源属性。
 
