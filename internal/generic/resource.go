@@ -503,6 +503,15 @@ func (r *genericResource) ModifyPlan(ctx context.Context, request resource.Modif
 		plan = normalized
 		response.Plan.Raw = plan
 	}
+	if r.ccTypeName == volcenginePrivateLinkVpcEndpointType {
+		normalized, err := normalizePrivateLinkVpcEndpointZonesPlan(request.Config.Raw, request.State.Raw, plan)
+		if err != nil {
+			response.Diagnostics.AddError("Unable to normalize PrivateLink VpcEndpoint zones plan", err.Error())
+			return
+		}
+		plan = normalized
+		response.Plan.Raw = plan
+	}
 
 	if len(r.collectionIdentities) == 0 {
 		return
@@ -860,7 +869,12 @@ func (r *genericResource) Update(ctx context.Context, request resource.UpdateReq
 		return
 	}
 
-	patchDocument, err := patchDocument(currentDesiredState, plannedDesiredState)
+	var patchDoc string
+	if r.ccTypeName == volcenginePrivateLinkVpcEndpointType {
+		patchDoc, err = patchPrivateLinkVpcEndpointDocument(currentDesiredState, plannedDesiredState, planRaw)
+	} else {
+		patchDoc, err = patchDocument(currentDesiredState, plannedDesiredState)
+	}
 
 	if err != nil {
 		response.Diagnostics.AddError(
@@ -872,7 +886,7 @@ func (r *genericResource) Update(ctx context.Context, request resource.UpdateReq
 	}
 
 	PatchDocumentArray := make([]any, 0)
-	err = json.Unmarshal([]byte(patchDocument), &PatchDocumentArray)
+	err = json.Unmarshal([]byte(patchDoc), &PatchDocumentArray)
 	if err != nil {
 		response.Diagnostics.Append(DesiredStateErrorDiag("Plan", err))
 		return
@@ -905,7 +919,7 @@ func (r *genericResource) Update(ctx context.Context, request resource.UpdateReq
 	}
 	res, err := tfcloudcontrol.Run(ctx, cloudControlClient, op)
 	if err == nil && res.Replayed {
-		err = r.handleReplayedUpdate(ctx, cloudControlClient, op, currentDesiredState, plannedDesiredState)
+		err = r.handleReplayedUpdate(ctx, cloudControlClient, op, currentDesiredState, plannedDesiredState, planRaw)
 	}
 	if err != nil {
 		if tfresource.NotFound(err) {
@@ -977,6 +991,8 @@ func (r *genericResource) normalizeUpdateStates(id, current, planned string) (st
 		current, planned, _, err = suppressTOSBucketInjectedACL(current, planned)
 	case volcenginePrivateLinkEndpointServiceType:
 		current, planned, _, err = suppressPrivateLinkEndpointServiceZoneIDs(current, planned)
+	case volcenginePrivateLinkVpcEndpointType:
+		current, planned, _, err = alignPrivateLinkVpcEndpointZones(current, planned)
 	}
 	if err != nil {
 		return "", "", fmt.Errorf("normalizing %s update: %w", r.ccTypeName, err)
@@ -990,7 +1006,7 @@ func (r *genericResource) normalizeUpdateStates(id, current, planned string) (st
 
 // A lost response can replay a successful indexed remove. Only reapply the
 // patch if a fresh read confirms that the original baseline still holds.
-func (r *genericResource) handleReplayedUpdate(ctx context.Context, client *cloudcontrol.CloudControl, op tfcloudcontrol.Operation, current, planned string) error {
+func (r *genericResource) handleReplayedUpdate(ctx context.Context, client *cloudcontrol.CloudControl, op tfcloudcontrol.Operation, current, planned string, planRaw tftypes.Value) error {
 	description, err := r.describeWithSysTag(ctx, client, op.Identifier)
 	if err != nil {
 		return fmt.Errorf("checking replayed update with GetResource: %w", err)
@@ -1022,7 +1038,14 @@ func (r *genericResource) handleReplayedUpdate(ctx context.Context, client *clou
 	if err != nil {
 		return err
 	}
-	if cmpRemote == cmpTarget {
+	cmpRemoteForTarget := cmpRemote
+	if r.ccTypeName == volcenginePrivateLinkVpcEndpointType {
+		cmpRemoteForTarget, err = stripPrivateLinkVpcEndpointUnknownZoneFields(cmpRemote, cmpTarget, planRaw)
+		if err != nil {
+			return err
+		}
+	}
+	if cmpRemoteForTarget == cmpTarget {
 		return nil
 	}
 	if cmpRemote != cmpCurrent {
