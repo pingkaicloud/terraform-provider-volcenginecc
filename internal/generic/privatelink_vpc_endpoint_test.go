@@ -1108,3 +1108,408 @@ func TestUpdateVpcEndpointExactPatchRegressions(t *testing.T) {
 		})
 	}
 }
+
+func TestVpcEndpointIncompleteConfigAndMonotonicPlanRegressions(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root, set, obj := vpcEndpointTestTypes()
+	zone := func(az, subnet, ip, ipv6 any) tftypes.Value {
+		return vpcEndpointZoneVal(obj, az, subnet, ip, ipv6)
+	}
+	aEmpty := zone("a", "sa", "10.0.0.1", "")
+	bEmpty := zone("b", "sb", "10.0.0.2", "")
+	v4 := []string{"ipv4"}
+
+	server := providerserver.NewProtocol6(vpcEndpointPlanTestProvider{})()
+
+	t.Run("single-zone IP-only config produces zero diff", func(t *testing.T) {
+		prior := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty})
+		cfg := vpcEndpointResVal(root, set, nil, "ep", v4, nil, nil, []tftypes.Value{zone(nil, nil, "10.0.0.1", nil)})
+		prop := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty})
+		planned := planVpcEndpointChange(t, server, root, cfg, prior, prop)
+		if paths := filteredPlanDiffPaths(t, planned, prior); len(paths) != 0 {
+			t.Fatalf("filtered diff paths = %v, want none\nplanned = %s", paths, planned)
+		}
+	})
+
+	t.Run("single-zone empty object config produces zero diff", func(t *testing.T) {
+		prior := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty})
+		cfg := vpcEndpointResVal(root, set, nil, "ep", v4, nil, nil, []tftypes.Value{zone(nil, nil, nil, nil)})
+		prop := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty})
+		planned := planVpcEndpointChange(t, server, root, cfg, prior, prop)
+		if paths := filteredPlanDiffPaths(t, planned, prior); len(paths) != 0 {
+			t.Fatalf("filtered diff paths = %v, want none\nplanned = %s", paths, planned)
+		}
+	})
+
+	t.Run("multi-zone ambiguous empty object allows Plan for deletion-time Observe and rejects destructive Update", func(t *testing.T) {
+		var updateCalls int
+		twoZoneProps := `{"Description":"ep","IpAddressVersions":["ipv4"],"Zones":[{"ZoneId":"a","SubnetId":"sa","PrivateIpAddress":"10.0.0.1","PrivateIpv6Address":""},{"ZoneId":"b","SubnetId":"sb","PrivateIpAddress":"10.0.0.2","PrivateIpv6Address":""}]}`
+		client := newLocalCloudControlClient(t, func(w http.ResponseWriter, req *http.Request) {
+			switch req.URL.Query().Get("Action") {
+			case "GetResource":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"Result": map[string]any{
+					"ResourceDescription": map[string]any{"Identifier": "ep-1", "Properties": twoZoneProps},
+				}})
+			case "UpdateResource":
+				updateCalls++
+				t.Fatalf("unexpected UpdateResource call for ambiguous empty zone")
+			default:
+				t.Fatalf("unexpected Cloud Control action %q", req.URL.Query().Get("Action"))
+			}
+		})
+		srv := providerserver.NewProtocol6(vpcEndpointPlanTestProvider{ccClient: client})()
+		empty := identityPlanDynamicValue(t, tftypes.Object{}, tftypes.NewValue(tftypes.Object{}, map[string]tftypes.Value{}))
+		if _, err := srv.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: empty}); err != nil {
+			t.Fatal(err)
+		}
+
+		prior := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty, bEmpty})
+		cfg := vpcEndpointResVal(root, set, nil, "ep", v4, nil, nil, []tftypes.Value{zone(nil, nil, nil, nil)})
+		prop := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty})
+		// Plan must succeed so Crossplane/Upjet Observe() never blocks Delete().
+		plan := planVpcEndpointChange(t, srv, root, cfg, prior, prop)
+
+		apply, err := srv.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+			TypeName:     "test_privatelink_vpc_endpoint",
+			Config:       identityPlanDynamicValue(t, root, cfg),
+			PriorState:   identityPlanDynamicValue(t, root, prior),
+			PlannedState: identityPlanDynamicValue(t, root, plan),
+		})
+		if err != nil {
+			t.Fatalf("ApplyResourceChange() error = %v", err)
+		}
+		sawErr := false
+		for _, d := range apply.Diagnostics {
+			if d.Severity == tfprotov6.DiagnosticSeverityError && strings.Contains(d.Detail, "zone_id and subnet_id") {
+				sawErr = true
+			}
+		}
+		if !sawErr {
+			t.Fatalf("expected explicit Update error for ambiguous empty zone, got diagnostics = %+v", apply.Diagnostics)
+		}
+		if updateCalls != 0 {
+			t.Fatalf("UpdateResource calls = %d, want 0", updateCalls)
+		}
+	})
+
+	t.Run("two-pass monotonicity when Pass 2 subnet_id is unknown at plan time and steals Pass 3 at apply time", func(t *testing.T) {
+		prior := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty})
+
+		// Pass 1 (plan time): second zone has unknown subnet_id; first zone {zone_id="a"}
+		// MUST NOT commit prior (a, sa, 10.0.0.1) as Known.
+		cfgPlan := vpcEndpointResVal(root, set, nil, "ep", v4, nil, nil, []tftypes.Value{
+			zone("a", nil, nil, nil),
+			zone(nil, tftypes.UnknownValue, "10.0.0.2", nil),
+		})
+		propPlan := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{
+			zone("a", nil, nil, nil),
+			zone(nil, tftypes.UnknownValue, "10.0.0.2", nil),
+		})
+		plan1 := planVpcEndpointChange(t, server, root, cfgPlan, prior, propPlan)
+		got1, _ := privateLinkObjectAttr(plan1, plVpcEndpointZonesAttr)
+		want1 := tftypes.NewValue(set, []tftypes.Value{
+			zone("a", tftypes.UnknownValue, tftypes.UnknownValue, tftypes.UnknownValue),
+			zone(tftypes.UnknownValue, tftypes.UnknownValue, "10.0.0.2", tftypes.UnknownValue),
+		})
+		if !got1.Equal(want1) {
+			t.Fatalf("plan pass 1 zones =\n  %s\nwant:\n  %s", got1, want1)
+		}
+
+		// Pass 2 (apply time): unknown subnet_id resolves to "sa" and matches (a, sa)
+		// via Pass 2; every change from pass 1 is Unknown -> Known refinement only.
+		cfgApply := vpcEndpointResVal(root, set, nil, "ep", v4, nil, nil, []tftypes.Value{
+			zone("a", nil, nil, nil),
+			zone(nil, "sa", "10.0.0.2", nil),
+		})
+		propApply := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{
+			zone("a", nil, nil, nil),
+			zone(nil, "sa", "10.0.0.2", nil),
+		})
+		plan2 := planVpcEndpointChange(t, server, root, cfgApply, prior, propApply)
+		got2, _ := privateLinkObjectAttr(plan2, plVpcEndpointZonesAttr)
+		want2 := tftypes.NewValue(set, []tftypes.Value{
+			zone("a", tftypes.UnknownValue, tftypes.UnknownValue, tftypes.UnknownValue),
+			zone("a", "sa", "10.0.0.2", ""),
+		})
+		if !got2.Equal(want2) {
+			t.Fatalf("plan pass 2 zones =\n  %s\nwant:\n  %s", got2, want2)
+		}
+	})
+
+	t.Run("two-pass monotonicity when Pass 1 key could collide with unknown subnet_id", func(t *testing.T) {
+		prior := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty, bEmpty})
+		cfgPlan := vpcEndpointResVal(root, set, nil, "ep", v4, nil, nil, []tftypes.Value{
+			zone("a", "sa", nil, nil),
+			zone("a", tftypes.UnknownValue, nil, nil),
+			zone("b", "sb", nil, nil),
+		})
+		propPlan := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{
+			zone("a", "sa", nil, nil),
+			zone("a", tftypes.UnknownValue, nil, nil),
+			zone("b", "sb", nil, nil),
+		})
+		plan1 := planVpcEndpointChange(t, server, root, cfgPlan, prior, propPlan)
+		got1, _ := privateLinkObjectAttr(plan1, plVpcEndpointZonesAttr)
+		// (a, sa) could collide with (a, Unknown) so it stays Unknown; (b, sb) cannot collide so it matches.
+		want1 := tftypes.NewValue(set, []tftypes.Value{
+			zone("a", "sa", tftypes.UnknownValue, tftypes.UnknownValue),
+			zone("a", tftypes.UnknownValue, tftypes.UnknownValue, tftypes.UnknownValue),
+			zone("b", "sb", "10.0.0.2", ""),
+		})
+		if !got1.Equal(want1) {
+			t.Fatalf("pass 1 collision guard zones =\n  %s\nwant:\n  %s", got1, want1)
+		}
+	})
+
+	t.Run("single-zone IP-only config plus description edit emits only description patch", func(t *testing.T) {
+		var ops []string
+		var updates int
+		client := newLocalCloudControlClient(t, func(w http.ResponseWriter, req *http.Request) {
+			var result any
+			switch req.URL.Query().Get("Action") {
+			case "GetResource":
+				desc := "ep"
+				if updates > 0 {
+					desc = "new"
+				}
+				props := `{"Description":"` + desc + `","IpAddressVersions":["ipv4"],"Zones":[{"ZoneId":"a","SubnetId":"sa","PrivateIpAddress":"10.0.0.1","PrivateIpv6Address":""}]}`
+				result = map[string]any{"ResourceDescription": map[string]any{"Identifier": "ep-1", "Properties": props}}
+			case "UpdateResource":
+				updates++
+				var in cloudcontrol.UpdateResourceInput
+				if err := json.NewDecoder(req.Body).Decode(&in); err != nil {
+					t.Fatal(err)
+				}
+				for _, raw := range in.PatchDocument {
+					op := raw.(map[string]any)
+					ops = append(ops, op["op"].(string)+" "+op["path"].(string))
+				}
+				result = map[string]any{"OperationStatus": base.SUCCESS, "EventTime": time.Now().UTC().Format(time.RFC3339)}
+			default:
+				t.Fatalf("unexpected Cloud Control action %q", req.URL.Query().Get("Action"))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"Result": result})
+		})
+		srv := providerserver.NewProtocol6(vpcEndpointPlanTestProvider{ccClient: client})()
+		empty := identityPlanDynamicValue(t, tftypes.Object{}, tftypes.NewValue(tftypes.Object{}, map[string]tftypes.Value{}))
+		if _, err := srv.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: empty}); err != nil {
+			t.Fatal(err)
+		}
+		prior := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty})
+		cfg := vpcEndpointResVal(root, set, nil, "new", v4, nil, nil, []tftypes.Value{zone(nil, nil, "10.0.0.1", nil)})
+		prop := vpcEndpointResVal(root, set, "ep-1", "new", v4, nil, nil, []tftypes.Value{aEmpty})
+		plan := planVpcEndpointChange(t, srv, root, cfg, prior, prop)
+		apply, err := srv.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+			TypeName:     "test_privatelink_vpc_endpoint",
+			Config:       identityPlanDynamicValue(t, root, cfg),
+			PriorState:   identityPlanDynamicValue(t, root, prior),
+			PlannedState: identityPlanDynamicValue(t, root, plan),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range apply.Diagnostics {
+			if d.Severity == tfprotov6.DiagnosticSeverityError {
+				t.Fatalf("ApplyResourceChange() diagnostic = %s: %s", d.Summary, d.Detail)
+			}
+		}
+		if updates != 1 || !slices.Equal(ops, []string{"replace /Description"}) {
+			t.Fatalf("updates=%d ops=%v, want 1 [replace /Description]", updates, ops)
+		}
+	})
+}
+
+func TestUpdateVpcEndpointReplayAndStalePlanIPv6(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root, set, obj := vpcEndpointTestTypes()
+	zone := func(az, subnet, ip, ipv6 any) tftypes.Value {
+		return vpcEndpointZoneVal(obj, az, subnet, ip, ipv6)
+	}
+	aEmpty := zone("a", "sa", "10.0.0.1", "")
+	aAuto := zone("a", "sa", nil, nil)
+	v4, dual := []string{"ipv4"}, []string{"ipv4", "ipv6"}
+
+	t.Run("replayed dual-stack enable succeeds when live IPv6 is empty or allocated", func(t *testing.T) {
+		for name, afterIPv6 := range map[string]string{
+			"still empty string": "",
+			"already allocated":  "fd00::1",
+		} {
+			t.Run(name, func(t *testing.T) {
+				var updateCalls int
+				beforeProps := `{"Description":"ep","IpAddressVersions":["ipv4"],"Zones":[{"ZoneId":"a","SubnetId":"sa","PrivateIpAddress":"10.0.0.1","PrivateIpv6Address":""}]}`
+				afterProps := `{"Description":"ep","IpAddressVersions":["ipv4","ipv6"],"Zones":[{"ZoneId":"a","SubnetId":"sa","PrivateIpAddress":"10.0.0.1","PrivateIpv6Address":"` + afterIPv6 + `"}]}`
+				client := newLocalCloudControlClient(t, func(w http.ResponseWriter, req *http.Request) {
+					var result any
+					switch req.URL.Query().Get("Action") {
+					case "GetResource":
+						props := beforeProps
+						if updateCalls > 0 {
+							props = afterProps
+						}
+						result = map[string]any{"ResourceDescription": map[string]any{"Identifier": "ep-1", "Properties": props}}
+					case "UpdateResource":
+						updateCalls++
+						// EventTime > 30s in the past marks the response as a Cloud Control replay.
+						result = map[string]any{
+							"OperationStatus": base.SUCCESS,
+							"EventTime":       time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339),
+						}
+					default:
+						t.Fatalf("unexpected Cloud Control action %q", req.URL.Query().Get("Action"))
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"Result": result})
+				})
+				srv := providerserver.NewProtocol6(vpcEndpointPlanTestProvider{ccClient: client})()
+				empty := identityPlanDynamicValue(t, tftypes.Object{}, tftypes.NewValue(tftypes.Object{}, map[string]tftypes.Value{}))
+				if _, err := srv.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: empty}); err != nil {
+					t.Fatal(err)
+				}
+				prior := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty})
+				cfg := vpcEndpointResVal(root, set, nil, "ep", dual, nil, nil, []tftypes.Value{aAuto})
+				prop := vpcEndpointResVal(root, set, "ep-1", "ep", dual, nil, nil, []tftypes.Value{aEmpty})
+				plan := planVpcEndpointChange(t, srv, root, cfg, prior, prop)
+				apply, err := srv.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+					TypeName:     "test_privatelink_vpc_endpoint",
+					Config:       identityPlanDynamicValue(t, root, cfg),
+					PriorState:   identityPlanDynamicValue(t, root, prior),
+					PlannedState: identityPlanDynamicValue(t, root, plan),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, d := range apply.Diagnostics {
+					if d.Severity == tfprotov6.DiagnosticSeverityError {
+						t.Fatalf("ApplyResourceChange() diagnostic = %s: %s", d.Summary, d.Detail)
+					}
+				}
+				if updateCalls != 1 {
+					t.Fatalf("UpdateResource calls = %d, want 1 (no unnecessary retry)", updateCalls)
+				}
+				newState, err := apply.NewState.Unmarshal(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				gotZones, _ := privateLinkObjectAttr(newState, plVpcEndpointZonesAttr)
+				wantZones := tftypes.NewValue(set, []tftypes.Value{zone("a", "sa", "10.0.0.1", afterIPv6)})
+				if !gotZones.Equal(wantZones) {
+					t.Fatalf("final zones = %s, want %s", gotZones, wantZones)
+				}
+			})
+		}
+	})
+
+	t.Run("replayed dual-stack enable still fails strictly when explicit private_ipv_6_address mismatches", func(t *testing.T) {
+		var updateCalls int
+		beforeProps := `{"Description":"ep","IpAddressVersions":["ipv4"],"Zones":[{"ZoneId":"a","SubnetId":"sa","PrivateIpAddress":"10.0.0.1","PrivateIpv6Address":""}]}`
+		afterProps := `{"Description":"ep","IpAddressVersions":["ipv4","ipv6"],"Zones":[{"ZoneId":"a","SubnetId":"sa","PrivateIpAddress":"10.0.0.1","PrivateIpv6Address":"fd00::1"}]}`
+		client := newLocalCloudControlClient(t, func(w http.ResponseWriter, req *http.Request) {
+			var result any
+			switch req.URL.Query().Get("Action") {
+			case "GetResource":
+				props := beforeProps
+				if updateCalls > 0 {
+					props = afterProps
+				}
+				result = map[string]any{"ResourceDescription": map[string]any{"Identifier": "ep-1", "Properties": props}}
+			case "UpdateResource":
+				updateCalls++
+				result = map[string]any{
+					"OperationStatus": base.SUCCESS,
+					"EventTime":       time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339),
+				}
+			default:
+				t.Fatalf("unexpected Cloud Control action %q", req.URL.Query().Get("Action"))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"Result": result})
+		})
+		srv := providerserver.NewProtocol6(vpcEndpointPlanTestProvider{ccClient: client})()
+		empty := identityPlanDynamicValue(t, tftypes.Object{}, tftypes.NewValue(tftypes.Object{}, map[string]tftypes.Value{}))
+		if _, err := srv.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: empty}); err != nil {
+			t.Fatal(err)
+		}
+		prior := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty})
+		cfg := vpcEndpointResVal(root, set, nil, "ep", dual, nil, nil, []tftypes.Value{zone("a", "sa", nil, "fd00::2")})
+		prop := vpcEndpointResVal(root, set, "ep-1", "ep", dual, nil, nil, []tftypes.Value{zone("a", "sa", "10.0.0.1", "fd00::2")})
+		plan := planVpcEndpointChange(t, srv, root, cfg, prior, prop)
+		apply, err := srv.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+			TypeName:     "test_privatelink_vpc_endpoint",
+			Config:       identityPlanDynamicValue(t, root, cfg),
+			PriorState:   identityPlanDynamicValue(t, root, prior),
+			PlannedState: identityPlanDynamicValue(t, root, plan),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sawErr := false
+		for _, d := range apply.Diagnostics {
+			if d.Severity == tfprotov6.DiagnosticSeverityError && strings.Contains(d.Detail, "different from both the baseline and the plan") {
+				sawErr = true
+			}
+		}
+		if !sawErr {
+			t.Fatalf("expected strict replay mismatch error for explicit IPv6, got diagnostics = %+v", apply.Diagnostics)
+		}
+	})
+
+	t.Run("stale plan when live cloud already enabled IPv6 and allocated address emits zero writes", func(t *testing.T) {
+		var updateCalls int
+		alreadyDualProps := `{"Description":"ep","IpAddressVersions":["ipv4","ipv6"],"Zones":[{"ZoneId":"a","SubnetId":"sa","PrivateIpAddress":"10.0.0.1","PrivateIpv6Address":"fd00::1"}]}`
+		client := newLocalCloudControlClient(t, func(w http.ResponseWriter, req *http.Request) {
+			var result any
+			switch req.URL.Query().Get("Action") {
+			case "GetResource":
+				result = map[string]any{"ResourceDescription": map[string]any{"Identifier": "ep-1", "Properties": alreadyDualProps}}
+			case "UpdateResource":
+				updateCalls++
+				t.Fatalf("unexpected UpdateResource call when live cloud already matches stale plan")
+			default:
+				t.Fatalf("unexpected Cloud Control action %q", req.URL.Query().Get("Action"))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"Result": result})
+		})
+		srv := providerserver.NewProtocol6(vpcEndpointPlanTestProvider{ccClient: client})()
+		empty := identityPlanDynamicValue(t, tftypes.Object{}, tftypes.NewValue(tftypes.Object{}, map[string]tftypes.Value{}))
+		if _, err := srv.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: empty}); err != nil {
+			t.Fatal(err)
+		}
+		prior := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty})
+		cfg := vpcEndpointResVal(root, set, nil, "ep", dual, nil, nil, []tftypes.Value{aAuto})
+		prop := vpcEndpointResVal(root, set, "ep-1", "ep", dual, nil, nil, []tftypes.Value{aEmpty})
+		plan := planVpcEndpointChange(t, srv, root, cfg, prior, prop)
+		apply, err := srv.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+			TypeName:     "test_privatelink_vpc_endpoint",
+			Config:       identityPlanDynamicValue(t, root, cfg),
+			PriorState:   identityPlanDynamicValue(t, root, prior),
+			PlannedState: identityPlanDynamicValue(t, root, plan),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range apply.Diagnostics {
+			if d.Severity == tfprotov6.DiagnosticSeverityError {
+				t.Fatalf("ApplyResourceChange() diagnostic = %s: %s", d.Summary, d.Detail)
+			}
+		}
+		if updateCalls != 0 {
+			t.Fatalf("UpdateResource calls = %d, want 0", updateCalls)
+		}
+		newState, err := apply.NewState.Unmarshal(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotZones, _ := privateLinkObjectAttr(newState, plVpcEndpointZonesAttr)
+		wantZones := tftypes.NewValue(set, []tftypes.Value{zone("a", "sa", "10.0.0.1", "fd00::1")})
+		if !gotZones.Equal(wantZones) {
+			t.Fatalf("final zones = %s, want %s", gotZones, wantZones)
+		}
+	})
+}

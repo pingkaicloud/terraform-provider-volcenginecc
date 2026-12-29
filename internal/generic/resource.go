@@ -919,7 +919,7 @@ func (r *genericResource) Update(ctx context.Context, request resource.UpdateReq
 	}
 	res, err := tfcloudcontrol.Run(ctx, cloudControlClient, op)
 	if err == nil && res.Replayed {
-		err = r.handleReplayedUpdate(ctx, cloudControlClient, op, currentDesiredState, plannedDesiredState)
+		err = r.handleReplayedUpdate(ctx, cloudControlClient, op, currentDesiredState, plannedDesiredState, planRaw)
 	}
 	if err != nil {
 		if tfresource.NotFound(err) {
@@ -1006,7 +1006,7 @@ func (r *genericResource) normalizeUpdateStates(id, current, planned string) (st
 
 // A lost response can replay a successful indexed remove. Only reapply the
 // patch if a fresh read confirms that the original baseline still holds.
-func (r *genericResource) handleReplayedUpdate(ctx context.Context, client *cloudcontrol.CloudControl, op tfcloudcontrol.Operation, current, planned string) error {
+func (r *genericResource) handleReplayedUpdate(ctx context.Context, client *cloudcontrol.CloudControl, op tfcloudcontrol.Operation, current, planned string, planRaw tftypes.Value) error {
 	description, err := r.describeWithSysTag(ctx, client, op.Identifier)
 	if err != nil {
 		return fmt.Errorf("checking replayed update with GetResource: %w", err)
@@ -1038,7 +1038,14 @@ func (r *genericResource) handleReplayedUpdate(ctx context.Context, client *clou
 	if err != nil {
 		return err
 	}
-	if cmpRemote == cmpTarget {
+	cmpRemoteForTarget := cmpRemote
+	if r.ccTypeName == volcenginePrivateLinkVpcEndpointType {
+		cmpRemoteForTarget, err = stripPrivateLinkVpcEndpointUnknownZoneFields(cmpRemote, cmpTarget, planRaw)
+		if err != nil {
+			return err
+		}
+	}
+	if cmpRemoteForTarget == cmpTarget {
 		return nil
 	}
 	if cmpRemote != cmpCurrent {
