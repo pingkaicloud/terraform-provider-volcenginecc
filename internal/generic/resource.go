@@ -869,7 +869,12 @@ func (r *genericResource) Update(ctx context.Context, request resource.UpdateReq
 		return
 	}
 
-	patchDocument, err := patchDocument(currentDesiredState, plannedDesiredState)
+	var patchDoc string
+	if r.ccTypeName == volcenginePrivateLinkVpcEndpointType {
+		patchDoc, err = patchPrivateLinkVpcEndpointDocument(currentDesiredState, plannedDesiredState, planRaw)
+	} else {
+		patchDoc, err = patchDocument(currentDesiredState, plannedDesiredState)
+	}
 
 	if err != nil {
 		response.Diagnostics.AddError(
@@ -881,7 +886,7 @@ func (r *genericResource) Update(ctx context.Context, request resource.UpdateReq
 	}
 
 	PatchDocumentArray := make([]any, 0)
-	err = json.Unmarshal([]byte(patchDocument), &PatchDocumentArray)
+	err = json.Unmarshal([]byte(patchDoc), &PatchDocumentArray)
 	if err != nil {
 		response.Diagnostics.Append(DesiredStateErrorDiag("Plan", err))
 		return
@@ -987,7 +992,7 @@ func (r *genericResource) normalizeUpdateStates(id, current, planned string) (st
 	case volcenginePrivateLinkEndpointServiceType:
 		current, planned, _, err = suppressPrivateLinkEndpointServiceZoneIDs(current, planned)
 	case volcenginePrivateLinkVpcEndpointType:
-		current, planned, _, err = suppressPrivateLinkVpcEndpointZones(current, planned)
+		current, planned, _, err = alignPrivateLinkVpcEndpointZones(current, planned)
 	}
 	if err != nil {
 		return "", "", fmt.Errorf("normalizing %s update: %w", r.ccTypeName, err)
