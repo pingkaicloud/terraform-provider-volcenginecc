@@ -503,6 +503,15 @@ func (r *genericResource) ModifyPlan(ctx context.Context, request resource.Modif
 		plan = normalized
 		response.Plan.Raw = plan
 	}
+	if r.ccTypeName == volcenginePrivateLinkVpcEndpointType {
+		normalized, err := normalizePrivateLinkVpcEndpointZonesPlan(request.Config.Raw, request.State.Raw, plan)
+		if err != nil {
+			response.Diagnostics.AddError("Unable to normalize PrivateLink VpcEndpoint zones plan", err.Error())
+			return
+		}
+		plan = normalized
+		response.Plan.Raw = plan
+	}
 
 	if len(r.collectionIdentities) == 0 {
 		return
@@ -977,6 +986,8 @@ func (r *genericResource) normalizeUpdateStates(id, current, planned string) (st
 		current, planned, _, err = suppressTOSBucketInjectedACL(current, planned)
 	case volcenginePrivateLinkEndpointServiceType:
 		current, planned, _, err = suppressPrivateLinkEndpointServiceZoneIDs(current, planned)
+	case volcenginePrivateLinkVpcEndpointType:
+		current, planned, _, err = suppressPrivateLinkVpcEndpointZones(current, planned)
 	}
 	if err != nil {
 		return "", "", fmt.Errorf("normalizing %s update: %w", r.ccTypeName, err)
