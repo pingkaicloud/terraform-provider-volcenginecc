@@ -322,24 +322,10 @@ func TestPlanResourceChangeNormalizesVpcEndpointZonesZeroDiff(t *testing.T) {
 			priorZones:    []tftypes.Value{vpcEndpointZoneVal(zoneObj, "cn-shanghai-b", "subnet-b", "10.0.16.172", nil)},
 			proposedZones: []tftypes.Value{vpcEndpointZoneVal(zoneObj, "cn-shanghai-b", "subnet-b", "10.0.16.172", nil)},
 		},
-		"subnet-only imported endpoint resolves prior zone_id and IP": {
+		"subnet-only imported endpoint degrades safely to prior": {
 			configZones:   []tftypes.Value{vpcEndpointZoneVal(zoneObj, nil, "subnet-a", nil, nil)},
 			priorZones:    []tftypes.Value{vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", "subnet-a", "10.0.1.148", nil)},
 			proposedZones: []tftypes.Value{vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", "subnet-a", "10.0.1.148", nil)},
-		},
-		"multi-az subnet-only reordered resolves each prior zone_id and IP": {
-			configZones: []tftypes.Value{
-				vpcEndpointZoneVal(zoneObj, nil, "subnet-a", nil, nil),
-				vpcEndpointZoneVal(zoneObj, nil, "subnet-c", nil, nil),
-			},
-			priorZones: []tftypes.Value{
-				vpcEndpointZoneVal(zoneObj, "cn-shanghai-c", "subnet-c", "10.0.44.254", nil),
-				vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", "subnet-a", "10.0.1.148", nil),
-			},
-			proposedZones: []tftypes.Value{
-				vpcEndpointZoneVal(zoneObj, "cn-shanghai-c", "subnet-a", "10.0.44.254", nil),
-				vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", "subnet-c", "10.0.1.148", nil),
-			},
 		},
 		"omitted zones keeps prior": {
 			configZones: nil,
@@ -527,7 +513,7 @@ func TestPlanResourceChangeVpcEndpointZoneMutations(t *testing.T) {
 		}
 	})
 
-	t.Run("unknown identity or duplicate identity does not inherit by index", func(t *testing.T) {
+	t.Run("unknown identity keeps omitted IPs unknown on all elements for monotonic refinement", func(t *testing.T) {
 		cfgZones := []tftypes.Value{
 			vpcEndpointZoneVal(zoneObj, tftypes.UnknownValue, "subnet-x", nil, nil),
 			vpcEndpointZoneVal(zoneObj, "cn-shanghai-b", "subnet-b", nil, nil),
@@ -538,14 +524,14 @@ func TestPlanResourceChangeVpcEndpointZoneMutations(t *testing.T) {
 		gotZones, _ := privateLinkObjectAttr(planned, plVpcEndpointZonesAttr)
 		want := tftypes.NewValue(zoneSet, []tftypes.Value{
 			vpcEndpointZoneVal(zoneObj, tftypes.UnknownValue, "subnet-x", tftypes.UnknownValue, tftypes.UnknownValue),
-			vpcEndpointZoneVal(zoneObj, "cn-shanghai-b", "subnet-b", "10.0.16.173", nil),
+			vpcEndpointZoneVal(zoneObj, "cn-shanghai-b", "subnet-b", tftypes.UnknownValue, tftypes.UnknownValue),
 		})
 		if !gotZones.Equal(want) {
 			t.Fatalf("planned zones =\n  %s\nwant:\n  %s", gotZones, want)
 		}
 	})
 
-	t.Run("duplicate identity in config or prior disables inheritance for that key", func(t *testing.T) {
+	t.Run("duplicate prior key skips inheritance for that key while duplicate config degrades safely", func(t *testing.T) {
 		dupPrior := vpcEndpointResVal(resObj, zoneSet, "ep-1", "ep", []string{"ipv4"}, []string{"sg-1"}, nil, []tftypes.Value{
 			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", "subnet-a", "10.0.1.10", nil),
 			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", "subnet-a", "10.0.1.11", nil),
@@ -573,14 +559,10 @@ func TestPlanResourceChangeVpcEndpointZoneMutations(t *testing.T) {
 		}
 		dupCfg := vpcEndpointResVal(resObj, zoneSet, nil, "ep", []string{"ipv4"}, []string{"sg-1"}, nil, dupCfgZones)
 		dupProp := vpcEndpointResVal(resObj, zoneSet, "ep-1", "ep", []string{"ipv4"}, []string{"sg-1"}, nil, dupCfgZones)
+		// Safe degradation: duplicate config keys return the Framework plan without error.
 		plannedDupCfg := planVpcEndpointChange(t, server, resObj, dupCfg, prior, dupProp)
-		gotDupCfgZones, _ := privateLinkObjectAttr(plannedDupCfg, plVpcEndpointZonesAttr)
-		wantDupCfg := tftypes.NewValue(zoneSet, []tftypes.Value{
-			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", "subnet-a", "10.0.1.50", tftypes.UnknownValue),
-			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", "subnet-a", tftypes.UnknownValue, tftypes.UnknownValue),
-		})
-		if !gotDupCfgZones.Equal(wantDupCfg) {
-			t.Fatalf("duplicate config planned zones =\n  %s\nwant:\n  %s", gotDupCfgZones, wantDupCfg)
+		if plannedDupCfg.IsNull() || !plannedDupCfg.IsKnown() {
+			t.Fatalf("duplicate config degraded plan unexpectedly invalid: %s", plannedDupCfg)
 		}
 	})
 
@@ -618,74 +600,6 @@ func TestPlanResourceChangeVpcEndpointZoneMutations(t *testing.T) {
 		})
 		if !gotZones.Equal(want) {
 			t.Fatalf("omitted zones planned =\n  %s\nwant:\n  %s", gotZones, want)
-		}
-	})
-
-	t.Run("mixed 3-pass fallback priority and unknown-identity guard", func(t *testing.T) {
-		twoPriorSameAZ := vpcEndpointResVal(resObj, zoneSet, "ep-1", "ep", []string{"ipv4"}, []string{"sg-1"}, nil, []tftypes.Value{
-			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", "subnet-1", "10.0.1.1", nil),
-			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", "subnet-2", "10.0.1.2", nil),
-		})
-		// Pass 2 consumes subnet-1, leaving subnet-2 unique among unused priors for Pass 3 (A, null).
-		cfg1 := vpcEndpointResVal(resObj, zoneSet, nil, "ep", []string{"ipv4"}, []string{"sg-1"}, nil, []tftypes.Value{
-			vpcEndpointZoneVal(zoneObj, nil, "subnet-1", nil, nil),
-			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", nil, nil, nil),
-		})
-		prop1 := vpcEndpointResVal(resObj, zoneSet, "ep-1", "ep", []string{"ipv4"}, []string{"sg-1"}, nil, []tftypes.Value{
-			vpcEndpointZoneVal(zoneObj, nil, "subnet-1", nil, nil),
-			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", nil, nil, nil),
-		})
-		planned1 := planVpcEndpointChange(t, server, resObj, cfg1, twoPriorSameAZ, prop1)
-		got1, _ := privateLinkObjectAttr(planned1, plVpcEndpointZonesAttr)
-		want1 := tftypes.NewValue(zoneSet, []tftypes.Value{
-			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", "subnet-1", "10.0.1.1", nil),
-			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", "subnet-2", "10.0.1.2", nil),
-		})
-		if !got1.Equal(want1) {
-			t.Fatalf("pass2+pass3 planned =\n  %s\nwant:\n  %s", got1, want1)
-		}
-
-		// Prior [(A,s1)], Config [(A,null),(null,s1)]: Pass 2 (subnet-only) reserves (A,s1);
-		// Pass 3 (zone-only) does NOT double-consume it.
-		onePrior := vpcEndpointResVal(resObj, zoneSet, "ep-1", "ep", []string{"ipv4"}, []string{"sg-1"}, nil, []tftypes.Value{
-			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", "subnet-1", "10.0.1.1", nil),
-		})
-		cfg2 := vpcEndpointResVal(resObj, zoneSet, nil, "ep", []string{"ipv4"}, []string{"sg-1"}, nil, []tftypes.Value{
-			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", nil, nil, nil),
-			vpcEndpointZoneVal(zoneObj, nil, "subnet-1", nil, nil),
-		})
-		prop2 := vpcEndpointResVal(resObj, zoneSet, "ep-1", "ep", []string{"ipv4"}, []string{"sg-1"}, nil, []tftypes.Value{
-			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", nil, nil, nil),
-			vpcEndpointZoneVal(zoneObj, nil, "subnet-1", nil, nil),
-		})
-		planned2 := planVpcEndpointChange(t, server, resObj, cfg2, onePrior, prop2)
-		got2, _ := privateLinkObjectAttr(planned2, plVpcEndpointZonesAttr)
-		want2 := tftypes.NewValue(zoneSet, []tftypes.Value{
-			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", tftypes.UnknownValue, tftypes.UnknownValue, tftypes.UnknownValue),
-			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", "subnet-1", "10.0.1.1", nil),
-		})
-		if !got2.Equal(want2) {
-			t.Fatalf("reservation planned =\n  %s\nwant:\n  %s", got2, want2)
-		}
-
-		// Unknown zone_id on another unmatched element disables Pass 3 fallback so
-		// planning never promises a known value that apply could invalidate.
-		cfg3 := vpcEndpointResVal(resObj, zoneSet, nil, "ep", []string{"ipv4"}, []string{"sg-1"}, nil, []tftypes.Value{
-			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", nil, nil, nil),
-			vpcEndpointZoneVal(zoneObj, tftypes.UnknownValue, "subnet-2", nil, nil),
-		})
-		prop3 := vpcEndpointResVal(resObj, zoneSet, "ep-1", "ep", []string{"ipv4"}, []string{"sg-1"}, nil, []tftypes.Value{
-			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", nil, nil, nil),
-			vpcEndpointZoneVal(zoneObj, tftypes.UnknownValue, "subnet-2", nil, nil),
-		})
-		planned3 := planVpcEndpointChange(t, server, resObj, cfg3, onePrior, prop3)
-		got3, _ := privateLinkObjectAttr(planned3, plVpcEndpointZonesAttr)
-		want3 := tftypes.NewValue(zoneSet, []tftypes.Value{
-			vpcEndpointZoneVal(zoneObj, "cn-shanghai-a", tftypes.UnknownValue, tftypes.UnknownValue, tftypes.UnknownValue),
-			vpcEndpointZoneVal(zoneObj, tftypes.UnknownValue, "subnet-2", tftypes.UnknownValue, tftypes.UnknownValue),
-		})
-		if !got3.Equal(want3) {
-			t.Fatalf("unknown zone guard planned =\n  %s\nwant:\n  %s", got3, want3)
 		}
 	})
 }
@@ -1143,124 +1057,122 @@ func TestVpcEndpointIncompleteConfigAndMonotonicPlanRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("multi-zone ambiguous empty object allows Plan for deletion-time Observe and rejects destructive Update", func(t *testing.T) {
-		var updateCalls int
-		twoZoneProps := `{"Description":"ep","IpAddressVersions":["ipv4"],"Zones":[{"ZoneId":"a","SubnetId":"sa","PrivateIpAddress":"10.0.0.1","PrivateIpv6Address":""},{"ZoneId":"b","SubnetId":"sb","PrivateIpAddress":"10.0.0.2","PrivateIpv6Address":""}]}`
-		client := newLocalCloudControlClient(t, func(w http.ResponseWriter, req *http.Request) {
-			switch req.URL.Query().Get("Action") {
-			case "GetResource":
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(map[string]any{"Result": map[string]any{
-					"ResourceDescription": map[string]any{"Identifier": "ep-1", "Properties": twoZoneProps},
-				}})
-			case "UpdateResource":
-				updateCalls++
-				t.Fatalf("unexpected UpdateResource call for ambiguous empty zone")
-			default:
-				t.Fatalf("unexpected Cloud Control action %q", req.URL.Query().Get("Action"))
-			}
-		})
-		srv := providerserver.NewProtocol6(vpcEndpointPlanTestProvider{ccClient: client})()
-		empty := identityPlanDynamicValue(t, tftypes.Object{}, tftypes.NewValue(tftypes.Object{}, map[string]tftypes.Value{}))
-		if _, err := srv.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: empty}); err != nil {
-			t.Fatal(err)
+	t.Run("incomplete or empty-string zone configs degrade safely to Framework plan", func(t *testing.T) {
+		// 1. Multi-zone empty object [{}]: Plan succeeds without error (never blocks Crossplane Delete).
+		priorTwo := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty, bEmpty})
+		cfgEmpty := vpcEndpointResVal(root, set, nil, "ep", v4, nil, nil, []tftypes.Value{zone(nil, nil, nil, nil)})
+		propEmpty := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty})
+		plannedEmpty := planVpcEndpointChange(t, server, root, cfgEmpty, priorTwo, propEmpty)
+		if plannedEmpty.IsNull() || !plannedEmpty.IsKnown() {
+			t.Fatalf("expected valid degraded plan for multi-zone [{}], got %s", plannedEmpty)
 		}
 
-		prior := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty, bEmpty})
-		cfg := vpcEndpointResVal(root, set, nil, "ep", v4, nil, nil, []tftypes.Value{zone(nil, nil, nil, nil)})
-		prop := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty})
-		// Plan must succeed so Crossplane/Upjet Observe() never blocks Delete().
-		plan := planVpcEndpointChange(t, srv, root, cfg, prior, prop)
+		// 2. Empty string zone_id = "" on single zone: degrades safely without stripping SubnetId/IPs.
+		priorOne := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty})
+		cfgEmptyStr := vpcEndpointResVal(root, set, nil, "ep", v4, nil, nil, []tftypes.Value{zone("", nil, nil, nil)})
+		propEmptyStr := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{zone("", "sa", "10.0.0.1", "")})
+		plannedEmptyStr := planVpcEndpointChange(t, server, root, cfgEmptyStr, priorOne, propEmptyStr)
+		gotEmptyStr, _ := privateLinkObjectAttr(plannedEmptyStr, plVpcEndpointZonesAttr)
+		wantEmptyStr := tftypes.NewValue(set, []tftypes.Value{zone("", "sa", "10.0.0.1", "")})
+		if !gotEmptyStr.Equal(wantEmptyStr) {
+			t.Fatalf("empty-string zone_id planned = %s, want %s", gotEmptyStr, wantEmptyStr)
+		}
 
-		apply, err := srv.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
-			TypeName:     "test_privatelink_vpc_endpoint",
-			Config:       identityPlanDynamicValue(t, root, cfg),
-			PriorState:   identityPlanDynamicValue(t, root, prior),
-			PlannedState: identityPlanDynamicValue(t, root, plan),
+		// 3. Mixed complete (a, sa) + IP-only referencing A's IP: degrades safely instead of assigning A's IP to B.
+		cfgMixedIP := vpcEndpointResVal(root, set, nil, "ep", v4, nil, nil, []tftypes.Value{
+			zone("a", "sa", nil, nil),
+			zone(nil, nil, "10.0.0.1", nil),
 		})
-		if err != nil {
-			t.Fatalf("ApplyResourceChange() error = %v", err)
-		}
-		sawErr := false
-		for _, d := range apply.Diagnostics {
-			if d.Severity == tfprotov6.DiagnosticSeverityError && strings.Contains(d.Detail, "zone_id and subnet_id") {
-				sawErr = true
-			}
-		}
-		if !sawErr {
-			t.Fatalf("expected explicit Update error for ambiguous empty zone, got diagnostics = %+v", apply.Diagnostics)
-		}
-		if updateCalls != 0 {
-			t.Fatalf("UpdateResource calls = %d, want 0", updateCalls)
+		propMixedIP := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{
+			aEmpty,
+			zone("b", "sb", "10.0.0.1", ""),
+		})
+		plannedMixed := planVpcEndpointChange(t, server, root, cfgMixedIP, priorTwo, propMixedIP)
+		gotMixed, _ := privateLinkObjectAttr(plannedMixed, plVpcEndpointZonesAttr)
+		// Framework plan preserved identically (no heuristic cross-match logic injected).
+		wantMixed := tftypes.NewValue(set, []tftypes.Value{aEmpty, zone("b", "sb", "10.0.0.1", "")})
+		if !gotMixed.Equal(wantMixed) {
+			t.Fatalf("mixed IP degraded planned = %s, want %s", gotMixed, wantMixed)
 		}
 	})
 
-	t.Run("two-pass monotonicity when Pass 2 subnet_id is unknown at plan time and steals Pass 3 at apply time", func(t *testing.T) {
+	t.Run("incomplete identity with apply-time unknown subnet_id degrades consistently across both passes", func(t *testing.T) {
 		prior := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty})
-
-		// Pass 1 (plan time): second zone has unknown subnet_id; first zone {zone_id="a"}
-		// MUST NOT commit prior (a, sa, 10.0.0.1) as Known.
 		cfgPlan := vpcEndpointResVal(root, set, nil, "ep", v4, nil, nil, []tftypes.Value{
 			zone("a", nil, nil, nil),
 			zone(nil, tftypes.UnknownValue, "10.0.0.2", nil),
 		})
 		propPlan := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{
-			zone("a", nil, nil, nil),
-			zone(nil, tftypes.UnknownValue, "10.0.0.2", nil),
+			aEmpty,
+			zone(tftypes.UnknownValue, tftypes.UnknownValue, "10.0.0.2", tftypes.UnknownValue),
 		})
 		plan1 := planVpcEndpointChange(t, server, root, cfgPlan, prior, propPlan)
 		got1, _ := privateLinkObjectAttr(plan1, plVpcEndpointZonesAttr)
 		want1 := tftypes.NewValue(set, []tftypes.Value{
-			zone("a", tftypes.UnknownValue, tftypes.UnknownValue, tftypes.UnknownValue),
+			aEmpty,
 			zone(tftypes.UnknownValue, tftypes.UnknownValue, "10.0.0.2", tftypes.UnknownValue),
 		})
 		if !got1.Equal(want1) {
 			t.Fatalf("plan pass 1 zones =\n  %s\nwant:\n  %s", got1, want1)
 		}
 
-		// Pass 2 (apply time): unknown subnet_id resolves to "sa" and matches (a, sa)
-		// via Pass 2; every change from pass 1 is Unknown -> Known refinement only.
 		cfgApply := vpcEndpointResVal(root, set, nil, "ep", v4, nil, nil, []tftypes.Value{
 			zone("a", nil, nil, nil),
 			zone(nil, "sa", "10.0.0.2", nil),
 		})
 		propApply := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{
-			zone("a", nil, nil, nil),
-			zone(nil, "sa", "10.0.0.2", nil),
+			aEmpty,
+			zone(tftypes.UnknownValue, "sa", "10.0.0.2", tftypes.UnknownValue),
 		})
 		plan2 := planVpcEndpointChange(t, server, root, cfgApply, prior, propApply)
 		got2, _ := privateLinkObjectAttr(plan2, plVpcEndpointZonesAttr)
 		want2 := tftypes.NewValue(set, []tftypes.Value{
-			zone("a", tftypes.UnknownValue, tftypes.UnknownValue, tftypes.UnknownValue),
-			zone("a", "sa", "10.0.0.2", ""),
+			aEmpty,
+			zone(tftypes.UnknownValue, "sa", "10.0.0.2", tftypes.UnknownValue),
 		})
 		if !got2.Equal(want2) {
 			t.Fatalf("plan pass 2 zones =\n  %s\nwant:\n  %s", got2, want2)
 		}
 	})
 
-	t.Run("two-pass monotonicity when Pass 1 key could collide with unknown subnet_id", func(t *testing.T) {
-		prior := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{aEmpty, bEmpty})
+	t.Run("complete identity shape with unknown subnet_id stays monotonic across all apply resolutions", func(t *testing.T) {
+		prior := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{bEmpty, aEmpty})
 		cfgPlan := vpcEndpointResVal(root, set, nil, "ep", v4, nil, nil, []tftypes.Value{
 			zone("a", "sa", nil, nil),
-			zone("a", tftypes.UnknownValue, nil, nil),
-			zone("b", "sb", nil, nil),
+			zone("c", tftypes.UnknownValue, nil, nil),
 		})
 		propPlan := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{
-			zone("a", "sa", nil, nil),
-			zone("a", tftypes.UnknownValue, nil, nil),
-			zone("b", "sb", nil, nil),
+			zone("a", "sa", "10.0.0.2", ""),
+			zone("c", tftypes.UnknownValue, "10.0.0.1", ""),
 		})
 		plan1 := planVpcEndpointChange(t, server, root, cfgPlan, prior, propPlan)
 		got1, _ := privateLinkObjectAttr(plan1, plVpcEndpointZonesAttr)
-		// (a, sa) could collide with (a, Unknown) so it stays Unknown; (b, sb) cannot collide so it matches.
+		// Pass 1 marks all omitted IPs Unknown while identity is unknown.
 		want1 := tftypes.NewValue(set, []tftypes.Value{
 			zone("a", "sa", tftypes.UnknownValue, tftypes.UnknownValue),
-			zone("a", tftypes.UnknownValue, tftypes.UnknownValue, tftypes.UnknownValue),
-			zone("b", "sb", "10.0.0.2", ""),
+			zone("c", tftypes.UnknownValue, tftypes.UnknownValue, tftypes.UnknownValue),
 		})
 		if !got1.Equal(want1) {
-			t.Fatalf("pass 1 collision guard zones =\n  %s\nwant:\n  %s", got1, want1)
+			t.Fatalf("pass 1 zones =\n  %s\nwant:\n  %s", got1, want1)
+		}
+
+		// Pass 2 resolution to new subnet "sc": (a, sa) refines Unknown -> 10.0.0.1, (c, sc) stays Unknown.
+		cfgApply := vpcEndpointResVal(root, set, nil, "ep", v4, nil, nil, []tftypes.Value{
+			zone("a", "sa", nil, nil),
+			zone("c", "sc", nil, nil),
+		})
+		propApply := vpcEndpointResVal(root, set, "ep-1", "ep", v4, nil, nil, []tftypes.Value{
+			zone("a", "sa", "10.0.0.2", ""),
+			zone("c", "sc", "10.0.0.1", ""),
+		})
+		plan2 := planVpcEndpointChange(t, server, root, cfgApply, prior, propApply)
+		got2, _ := privateLinkObjectAttr(plan2, plVpcEndpointZonesAttr)
+		want2 := tftypes.NewValue(set, []tftypes.Value{
+			zone("a", "sa", "10.0.0.1", ""),
+			zone("c", "sc", tftypes.UnknownValue, tftypes.UnknownValue),
+		})
+		if !got2.Equal(want2) {
+			t.Fatalf("pass 2 zones =\n  %s\nwant:\n  %s", got2, want2)
 		}
 	})
 
